@@ -5,6 +5,9 @@ import logging
 import re
 import time
 
+from selenium.webdriver.common.by import By
+from selenium.common.exceptions import NoSuchElementException
+
 from src.config import HDB_SEARCH_URL, CACHE_DIR, UF_ALVO
 from src.scraping.driver import create_driver
 from src.scraping.captcha import resolver_captcha
