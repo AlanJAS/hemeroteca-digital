@@ -221,7 +221,8 @@ def _pesquisar_periodo(driver, periodo: str, uf) -> list[dict]:
     try:
         if not _aguardar_resultados(driver):
             return []
-        acervos = _extrair_tabela(driver)
+        direto = _extrair_docreader(driver)
+        acervos = [direto] if direto else _extrair_tabela(driver)
         if not acervos:
             raise TimeoutError("Tabela encontrada, mas nenhum BIB extraído")
         return acervos
@@ -229,6 +230,31 @@ def _pesquisar_periodo(driver, periodo: str, uf) -> list[dict]:
         driver.close()
         driver.switch_to.window(janela_principal)
         time.sleep(1)
+
+
+def _extrair_docreader(driver):
+    """Identifica um acervo aberto diretamente, sem tabela de resultados."""
+    from urllib.parse import parse_qs, urlparse
+
+    url = urlparse(driver.current_url)
+    if not url.path.lower().endswith("/docreader/docreader.aspx"):
+        return None
+
+    bib = parse_qs(url.query).get("bib", [""])[0]
+    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)*", bib):
+        return None
+
+    titulo = driver.title.strip()
+    suffix = " - DocReader Web"
+    if not titulo.endswith(suffix):
+        return None
+    nome = titulo[:-len(suffix)].strip()
+    if not nome:
+        return None
+
+    # PagTotalLbl pode indicar apenas o total da edição atual.
+    # Não usar esse valor como total do acervo.
+    return {"bib": bib, "nome": nome, "paginas": 0}
 
 
 def _aguardar_resultados(driver, timeout=300):
@@ -244,6 +270,9 @@ def _aguardar_resultados(driver, timeout=300):
     while time.monotonic() < deadline:
         if captcha_visivel(driver):
             raise TimeoutError("CAPTCHA ainda visível; busca não confirmada")
+        if _extrair_docreader(driver):
+            logger.info("Resultado direto no DocReader")
+            return True
         if driver.find_elements(By.CSS_SELECTOR, "tr.rgRow, tr.rgAltRow"):
             return True
         texto = driver.find_element(By.TAG_NAME, "body").text.strip()
