@@ -1,4 +1,4 @@
-"""Módulo para buscar e listar todos os acervos (jornais) de Pernambuco na HDB."""
+"""Módulo para buscar e listar todos os acervos (jornais) do Brasil na HDB."""
 
 import json
 import logging
@@ -8,7 +8,7 @@ import time
 from selenium.webdriver.common.by import By
 from selenium.common.exceptions import NoSuchElementException
 
-from src.config import HDB_SEARCH_URL, CACHE_DIR, UF_ALVO
+from src.config import HDB_SEARCH_URL, CACHE_DIR
 from src.scraping.driver import create_driver
 from src.scraping.captcha import resolver_captcha
 from src.scraping.acervos_telerik import (
@@ -21,72 +21,76 @@ from src.scraping.acervos_telerik import (
 
 logger = logging.getLogger(__name__)
 
-ACERVOS_CACHE = CACHE_DIR / "acervos_pe.json"
+ACERVOS_CACHE = CACHE_DIR / "acervos_brasil.json"
+ACERVOS_PARTIAL = CACHE_DIR / "acervos_brasil_partial.json"
+UFS = set("AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO".split())
 
 
 def _eval_js(driver, code):
     return _eval_js_impl(driver, code)
 
+
+def _salvar_json(path, data):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
 def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
-    """Busca todos os acervos de PE, iterando por todos os períodos."""
+    """Busca os acervos de todas as UFs disponíveis, com retomada."""
     if ACERVOS_CACHE.exists():
-        logger.info("Carregando acervos do cache")
-        with open(ACERVOS_CACHE) as f:
-            acervos = json.load(f)
-        logger.info(f"Cache: {len(acervos)} acervos de {UF_ALVO}")
-        return acervos
+        return json.loads(ACERVOS_CACHE.read_text(encoding="utf-8"))
 
     own_driver = driver is None
     if own_driver:
         driver = create_driver(headless=headless)
 
-    todos_acervos = []
-    seen_bibs = set()
+    try:
+        progress = {"acervos": {}, "done": []}
+        if ACERVOS_PARTIAL.exists():
+            progress = json.loads(ACERVOS_PARTIAL.read_text(encoding="utf-8"))
+        acervos = progress["acervos"]
+        done = set(progress["done"])
 
-    # Passo 1: ir à HDB, selecionar PE, e ler os períodos disponíveis
-    periodos = _setup_e_ler_periodos(driver)
-    logger.info(f"Períodos disponíveis para {UF_ALVO}: {len(periodos)} -> {periodos}")
+        driver.get(HDB_SEARCH_URL)
+        time.sleep(5)
+        resolver_captcha(driver, max_tentativas=5, timeout_manual=300)
+        _clicar_aba_local(driver)
+        estados = list(dict.fromkeys(uf for uf in _telerik_get_items(driver, "UFCmb3") if uf in UFS))
+        if not estados:
+            raise RuntimeError("Nenhuma UF encontrada no seletor UFCmb3")
+        logger.info("UFs disponíveis: %s", estados)
 
-    if not periodos:
-        logger.error("Nenhum período encontrado! Verifique se o site está acessível.")
+        for uf in estados:
+            periodos = _setup_e_ler_periodos(driver, uf)
+            if not periodos:
+                raise RuntimeError(f"Nenhum período encontrado para {uf}")
+            for periodo in periodos:
+                key = f"{uf}|{periodo}"
+                if key in done:
+                    continue
+                logger.info("Buscando %s | %s", uf, periodo)
+                try:
+                    resultados = _pesquisar_periodo(driver, periodo, uf)
+                except TimeoutError as exc:
+                    logger.error("Busca pendente %s: %s", key, exc)
+                    raise
+                for a in resultados:
+                    bib = a["bib"]
+                    if bib not in acervos:
+                        acervos[bib] = dict(a, uf=uf, periodo_busca=periodo)
+                done.add(key)
+                progress["done"] = sorted(done)
+                _salvar_json(ACERVOS_PARTIAL, progress)
+                logger.info("%s acervos únicos encontrados", len(acervos))
+
+        resultado = sorted(acervos.values(), key=lambda a: (a["uf"], a["nome"], a["bib"]))
+        _salvar_json(ACERVOS_CACHE, resultado)
+        ACERVOS_PARTIAL.unlink(missing_ok=True)
+        return resultado
+    finally:
         if own_driver:
             driver.quit()
-        return []
-
-    # Passo 2: para cada período, selecionar e pesquisar
-    for i, periodo in enumerate(periodos):
-        logger.info(f"[{i+1}/{len(periodos)}] Período {periodo}...")
-        try:
-            acervos_periodo = _pesquisar_periodo(driver, periodo)
-            novos = 0
-            for a in acervos_periodo:
-                if a["bib"] not in seen_bibs:
-                    seen_bibs.add(a["bib"])
-                    a["periodo_busca"] = periodo
-                    todos_acervos.append(a)
-                    novos += 1
-            logger.info(f"  -> {len(acervos_periodo)} jornais, {novos} novos "
-                        f"({len(todos_acervos)} únicos total)")
-        except Exception as e:
-            logger.error(f"  Erro no período {periodo}: {e}")
-            # Recriar driver e continuar
-            try:
-                driver.quit()
-            except Exception:
-                pass
-            driver = create_driver(headless=headless)
-
-        # Salvar cache parcial a cada período
-        if todos_acervos:
-            with open(ACERVOS_CACHE, "w", encoding="utf-8") as f:
-                json.dump(todos_acervos, f, ensure_ascii=False, indent=2)
-
-    logger.info(f"Total de acervos únicos de {UF_ALVO}: {len(todos_acervos)}")
-
-    if own_driver:
-        driver.quit()
-
-    return todos_acervos
 
 
 def _aguardar_ajax(driver, timeout=20):
@@ -105,8 +109,8 @@ def _clicar_aba_local(driver):
     _clicar_aba_local_impl(driver)
 
 
-def _setup_e_ler_periodos(driver) -> list[str]:
-    """Navega à HDB, seleciona aba Local + PE, retorna períodos disponíveis."""
+def _setup_e_ler_periodos(driver, uf) -> list[str]:
+    """Navega à HDB, seleciona aba Local + UF, retorna períodos disponíveis."""
     driver.get(HDB_SEARCH_URL)
     time.sleep(5)
 
@@ -116,8 +120,8 @@ def _setup_e_ler_periodos(driver) -> list[str]:
     # Aba Local (3a)
     _clicar_aba_local(driver)
 
-    # Selecionar PE
-    _telerik_select(driver, "UFCmb3", UF_ALVO)
+    # Selecionar UF
+    _telerik_select(driver, "UFCmb3", uf)
     time.sleep(3)
     _aguardar_ajax(driver)
 
@@ -133,20 +137,20 @@ def _setup_e_ler_periodos(driver) -> list[str]:
             break
         time.sleep(1)
     else:
-        logger.warning("PeriodoCmb3 não habilitou após selecionar PE")
+        raise TimeoutError(f"PeriodoCmb3 não habilitou para {uf}")
 
     time.sleep(1)
 
-    # Ler períodos disponíveis para PE (filtrar "Todos" e "n.i.")
+    # Ler períodos disponíveis para UF (filtrar "Todos" e "n.i.")
     periodos = _telerik_get_items(driver, "PeriodoCmb3")
     periodos = [p for p in periodos
                 if not p.lower().startswith("todos") and p != "n.i."]
     return periodos
 
 
-def _pesquisar_periodo(driver, periodo: str) -> list[dict]:
+def _pesquisar_periodo(driver, periodo: str, uf) -> list[dict]:
     """
-    Navega à HDB, seleciona PE + período, pesquisa, e extrai resultados.
+    Navega à HDB, seleciona UF + período, pesquisa, e extrai resultados.
     Cada chamada faz a navegação completa para garantir estado limpo.
     """
     driver.get(HDB_SEARCH_URL)
@@ -158,8 +162,8 @@ def _pesquisar_periodo(driver, periodo: str) -> list[dict]:
     # Aba Local
     _clicar_aba_local(driver)
 
-    # Selecionar PE
-    _telerik_select(driver, "UFCmb3", UF_ALVO)
+    # Selecionar UF
+    _telerik_select(driver, "UFCmb3", uf)
     time.sleep(3)
     _aguardar_ajax(driver)
 
@@ -208,55 +212,53 @@ def _pesquisar_periodo(driver, periodo: str) -> list[dict]:
             break
         time.sleep(1)
     else:
-        logger.warning(f"  Nenhuma janela de resultados para {periodo}")
-        return []
+        raise TimeoutError(f"Sem janela de resultados: {uf} {periodo}")
 
     # Trocar para janela de resultados
     driver.switch_to.window(driver.window_handles[-1])
     time.sleep(3)
 
-    # Verificar CAPTCHA / aguardar resultados
-    _aguardar_resultados(driver)
-
-    # Extrair da tabela
-    acervos = _extrair_tabela(driver)
-
-    # Fechar janela e voltar
     try:
+        if not _aguardar_resultados(driver):
+            return []
+        acervos = _extrair_tabela(driver)
+        if not acervos:
+            raise TimeoutError("Tabela encontrada, mas nenhum BIB extraído")
+        return acervos
+    finally:
         driver.close()
-    except Exception:
-        pass
-    try:
         driver.switch_to.window(janela_principal)
-    except Exception:
-        pass
-    time.sleep(1)
-
-    return acervos
+        time.sleep(1)
 
 
 def _aguardar_resultados(driver, timeout=300):
-    """Aguarda resultados carregarem. Tenta resolver CAPTCHA automaticamente."""
-    page = driver.page_source.lower()
-    if "rgrow" in page or "bibmaisbutton" in page:
-        return
+    """Retorna False somente quando a página confirma ausência de resultados."""
+    from src.scraping.captcha import captcha_visivel
 
-    # Tentar auto-resolver CAPTCHA (com fallback manual)
-    resolver_captcha(driver, max_tentativas=5, timeout_manual=timeout)
+    if captcha_visivel(driver):
+        if not resolver_captcha(driver, max_tentativas=5, timeout_manual=timeout):
+            raise TimeoutError("CAPTCHA não resolvido")
 
-    # Após CAPTCHA, aguardar resultados aparecerem
-    for _ in range(30):
+    deadline = time.monotonic() + 120
+    texto = ""
+    while time.monotonic() < deadline:
+        if captcha_visivel(driver):
+            raise TimeoutError("CAPTCHA ainda visível; busca não confirmada")
+        if driver.find_elements(By.CSS_SELECTOR, "tr.rgRow, tr.rgAltRow"):
+            return True
+        texto = driver.find_element(By.TAG_NAME, "body").text.strip()
+        if re.search(
+            r"nenhum(?:a)?\s+(?:registro|resultado|documento|acervo)\s+(?:encontrad[oa]|localizad[oa])"
+            r"|n[aã]o\s+(?:foram\s+)?encontrad[oa]s?\s+(?:registros|resultados|documentos|acervos)"
+            r"|no records to display",
+            texto, re.IGNORECASE,
+        ):
+            logger.info("Pesquisa sem resultados (confirmada pela página)")
+            return False
         time.sleep(1)
-        try:
-            page = driver.page_source.lower()
-            if "rgrow" in page or "bibmaisbutton" in page:
-                logger.info("Resultados carregados!")
-                time.sleep(2)
-                return
-        except Exception:
-            return
 
-    logger.error("Timeout aguardando resultados após CAPTCHA")
+    logger.error("Página de resultados: %s | %s", driver.title, texto[:500])
+    raise TimeoutError("Timeout aguardando resultados após CAPTCHA")
 
 
 def _extrair_tabela(driver) -> list[dict]:
@@ -304,13 +306,14 @@ def listar_acervos():
         acervos = json.load(f)
 
     total_paginas = sum(a.get("paginas", 0) for a in acervos)
-    print(f"\nAcervos de {UF_ALVO}: {len(acervos)} jornais | {total_paginas:,} páginas total\n")
+    print(f"\nAcervos do Brasil: {len(acervos)} jornais | {total_paginas:,} páginas total\n")
     for i, a in enumerate(acervos, 1):
         print(f"  {i:3d}. [{a['bib']:>10}] {a['nome']} ({a.get('paginas', '?')} pág.)")
 
 
 def limpar_cache():
     """Remove o cache de acervos."""
+    ACERVOS_PARTIAL.unlink(missing_ok=True)
     if ACERVOS_CACHE.exists():
         ACERVOS_CACHE.unlink()
         print("Cache de acervos removido.")

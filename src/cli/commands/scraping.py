@@ -13,23 +13,24 @@ def register_scraping_commands(cli) -> None:
     @click.option("--headless/--no-headless", default=False,
                   help="Modo headless do Chrome (default: visual, para resolver CAPTCHA)")
     def listar(headless):
-        """Lista todos os acervos (jornais) disponíveis de Pernambuco."""
+        """Lista todos os acervos (jornais) disponíveis do Brasil."""
         from src.scraping.acervos import buscar_acervos
 
-        console.print("\n[bold]Buscando acervos de PE na Hemeroteca Digital...[/bold]")
+        console.print("\n[bold]Buscando acervos do Brasil na Hemeroteca Digital...[/bold]")
         console.print("[yellow]NOTA: Se aparecer CAPTCHA, resolva manualmente no navegador.[/yellow]\n")
 
         acervos = buscar_acervos(headless=headless)
 
         from rich.table import Table
 
-        table = Table(title=f"Acervos de PE ({len(acervos)} jornais)")
+        table = Table(title=f"Acervos do Brasil ({len(acervos)} jornais)")
         table.add_column("#", style="dim", width=5)
         table.add_column("Código", style="cyan", width=10)
+        table.add_column("UF")
         table.add_column("Jornal", style="green")
 
         for index, acervo in enumerate(acervos, 1):
-            table.add_row(str(index), acervo["bib"], acervo["nome"])
+            table.add_row(str(index), acervo["bib"], acervo.get("uf", ""), acervo["nome"])
 
         console.print(table)
 
@@ -246,7 +247,7 @@ def register_scraping_commands(cli) -> None:
         from src.config import CACHE_DIR
         from src.scraping.parallel import run_parallel_pipeline
 
-        cache_file = CACHE_DIR / "acervos_pe.json"
+        cache_file = CACHE_DIR / "acervos_brasil.json"
         if bib:
             acervos = [{"bib": bib, "nome": f"Acervo {bib}"}]
         elif cache_file.exists():
