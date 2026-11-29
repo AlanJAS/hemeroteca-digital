@@ -41,8 +41,8 @@ class JornalScraper:
         self.nome = nome
         self.jornal_img_dir = IMAGES_DIR / bib
         self.jornal_img_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_file = CACHE_DIR / f"{bib}_pages.json"
-        self.pages_done = self._load_cache()
+        self.cache_file = CACHE_DIR / f"{bib}_original_pages.json"
+        self.pages_done = self._load_original_cache()
         # Thread pool para downloads assíncronos
         self._download_pool = create_download_pool(max_workers=3)
         self._download_futures = []
@@ -74,8 +74,105 @@ class JornalScraper:
         return pages
 
     def _save_cache(self):
-        with open(self.cache_file, "w") as f:
-            json.dump(list(self.pages_done), f)
+        temp = self.cache_file.with_suffix(".tmp")
+        temp.write_text(json.dumps(self._original_sizes, ensure_ascii=False),
+                        encoding="utf-8")
+        temp.replace(self.cache_file)
+
+    def _load_original_cache(self) -> set:
+        from PIL import Image
+
+        self._original_sizes = {}
+        if not self.cache_file.exists():
+            return set()
+        saved = json.loads(self.cache_file.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            return set()
+        pages = set()
+        for number, dimensions in saved.items():
+            try:
+                number = int(number)
+                if number < 1:
+                    continue
+                path = self.jornal_img_dir / f"{self.bib}_{number:05d}.jpg"
+                with Image.open(path) as img:
+                    if img.format != "JPEG" or img.size != tuple(dimensions):
+                        continue
+                    img.verify()
+                with Image.open(path) as img:
+                    img.load()
+                self._original_sizes[str(number)] = list(dimensions)
+                pages.add(str(number))
+            except Exception:
+                continue
+        # Mesmo sem o patch de retomada, não pule lacunas.
+        prefix = set()
+        number = 1
+        while str(number) in pages:
+            prefix.add(str(number))
+            number += 1
+        return prefix
+
+    def _capturar_original(self, path, global_page):
+        import re
+        from urllib.parse import urlsplit
+        from PIL import Image
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        def manual():
+            if self._captcha_visivel():
+                if getattr(self.driver, "_codex_headless", False):
+                    raise RuntimeError("CAPTCHA: execute com --no-headless")
+                logger.warning("Resolva o CAPTCHA manualmente no navegador")
+                while self._captcha_visivel():
+                    time.sleep(1)
+
+        manual()
+        self.driver.find_element(By.ID, "Zoom100Btn").click()
+        time.sleep(CLICK_PAUSE)
+        self._aguardar_carregamento()
+
+        def original(driver):
+            manual()
+            image = driver.execute_script("""
+                const i = document.getElementById('DocumentoImg');
+                return i && i.complete && i.naturalWidth ?
+                    [i.src, i.naturalWidth, i.naturalHeight] : null;
+            """)
+            if not image:
+                return False
+            src, w, h = image
+            name = urlsplit(src).path.rsplit("/", 1)[-1]
+            m = re.fullmatch(r"I(\d+)-.*-(\d+)-(\d+)-(\d+)-(\d+)\.jpg", name, re.I)
+            if not m:
+                return False
+            page, ch, cw, oh, ow = map(int, m.groups())
+            if page == global_page and (w, h) == (cw, ch) == (ow, oh):
+                return src, (w, h)
+            return False
+
+        src, dimensions = WebDriverWait(self.driver, 60).until(original)
+        if self._original_sizes.get(str(global_page)) == list(dimensions):
+            return
+        self._refresh_http_headers()
+        temp = path.with_suffix(".jpg.part")
+        temp.unlink(missing_ok=True)
+        try:
+            saved = _download_image_task(src, temp, self._cookie_str,
+                                         self._user_agent, self._referer)
+            if not saved:
+                raise RuntimeError(f"Download falhou: {path}")
+            with Image.open(temp) as img:
+                if img.format != "JPEG" or img.size != dimensions:
+                    raise RuntimeError(f"Imagem fora do tamanho original: {path}")
+                img.verify()
+            with Image.open(temp) as img:
+                img.load()
+            temp.replace(path)
+            self._original_sizes[str(global_page)] = list(dimensions)
+            logger.info("Original: %s (%sx%s)", path.name, *dimensions)
+        finally:
+            temp.unlink(missing_ok=True)
 
     def _refresh_http_headers(self):
         """Atualiza cookies/headers do driver (chamar 1x por acervo ou após CAPTCHA)."""
@@ -231,41 +328,14 @@ class JornalScraper:
                     metadata["ano"] = pasta_antes
                     metadata["edicao"] = ""
 
-                # Enfileirar download assíncrono se temos img src
+                # Captura síncrona, em tamanho original, antes de registrar progresso.
                 img_file = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
-                if state["imgSrc"] and not img_file.exists():
-                    fut = self._download_pool.submit(
-                        _download_image_task,
-                        state["imgSrc"], img_file,
-                        self._cookie_str, self._user_agent, self._referer,
-                    )
-                    self._download_futures.append(fut)
-                    metadata["imagem"] = str(img_file)
-                elif img_file.exists():
-                    metadata["imagem"] = str(img_file)
-                else:
-                    # Sem src ainda - tentar uma vez rápida
-                    time.sleep(0.3)
-                    src = self.driver.execute_script("""
-                        var img = document.getElementById('DocumentoImg');
-                        return (img && img.src && img.src.indexOf('cache') > -1) ? img.src : null;
-                    """)
-                    if src:
-                        fut = self._download_pool.submit(
-                            _download_image_task,
-                            src, img_file,
-                            self._cookie_str, self._user_agent, self._referer,
-                        )
-                        self._download_futures.append(fut)
-                        metadata["imagem"] = str(img_file)
-                    else:
-                        metadata["imagem"] = ""
+                self._capturar_original(img_file, global_page)
+                metadata["imagem"] = str(img_file)
 
                 resultados.append(metadata)
                 self.pages_done.add(page_str)
-
-                if len(resultados) % save_interval == 0:
-                    self._save_cache()
+                self._save_cache()
 
                 if len(resultados) % 100 == 0:
                     logger.info(f"  [{self.bib}] {len(resultados)} pgs "
@@ -273,6 +343,7 @@ class JornalScraper:
 
             except Exception as e:
                 logger.error(f"Erro na página {global_page} ({pasta_antes}): {e}")
+                raise
 
             # Avançar para próxima página
             self._proxima_pagina()
