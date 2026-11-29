@@ -52,10 +52,26 @@ class JornalScraper:
         self._referer = None
 
     def _load_cache(self) -> set:
-        if self.cache_file.exists():
-            with open(self.cache_file) as f:
-                return set(json.load(f))
-        return set()
+        from PIL import Image
+
+        pages = set()
+        prefix = f"{self.bib}_"
+        for path in self.jornal_img_dir.glob(f"{prefix}*.jpg"):
+            number = path.stem[len(prefix):]
+            if not number.isdigit() or int(number) < 1:
+                continue
+            try:
+                with Image.open(path) as img:
+                    img.verify()
+                with Image.open(path) as img:
+                    img.load()
+                pages.add(str(int(number)))
+            except Exception:
+                from uuid import uuid4
+                invalid = path.with_name(f"{path.name}.{uuid4().hex}.invalid")
+                path.rename(invalid)
+                logger.warning("Imagem inválida preservada: %s", invalid)
+        return pages
 
     def _save_cache(self):
         with open(self.cache_file, "w") as f:
@@ -80,28 +96,40 @@ class JornalScraper:
         return _get_pasta_atual_impl(self.driver)
 
     def _avancar_para_pagina_global(self, target: int):
-        """Avança via PagPosBtn até chegar na página global desejada."""
-        max_skip = target - 1
-        skipped = 0
-        while skipped < max_skip:
-            pages_in_edition = self._get_total_paginas()
-            current_page_in_ed = self._get_pagina_atual_num()
-            remaining_in_ed = pages_in_edition - current_page_in_ed
-            pages_to_skip = max_skip - skipped
+        """Solicita a página física diretamente e confirma o JPEG recebido."""
+        import re
+        from urllib.parse import urlsplit
+        from selenium.webdriver.support.ui import WebDriverWait
 
-            if pages_to_skip >= remaining_in_ed:
-                if remaining_in_ed > 0:
-                    self._navegar_para_pagina(pages_in_edition)
-                    time.sleep(0.5)
-                    skipped += remaining_in_ed
-                self._proxima_pagina()
-                time.sleep(0.5)
-                skipped += 1
-            else:
-                target_in_ed = current_page_in_ed + pages_to_skip
-                self._navegar_para_pagina(target_in_ed)
-                skipped += pages_to_skip
-        logger.info(f"Avançou para página global {target} (pulou {skipped})")
+        self.driver.execute_script("""
+            const p = document.getElementById('hPagFis');
+            const b = document.getElementById('CarregaImagemHiddenButton');
+            if (!p || !b) throw Error('Controles ausentes');
+            p.value = String(arguments[0]);
+            b.click();
+        """, target)
+        time.sleep(CLICK_PAUSE)
+        self._aguardar_carregamento()
+
+        def confirm(driver):
+            if self._captcha_visivel():
+                if getattr(driver, "_codex_headless", False):
+                    raise RuntimeError("CAPTCHA: execute com --no-headless")
+                logger.warning("Resolva o CAPTCHA manualmente no navegador")
+                while self._captcha_visivel():
+                    time.sleep(1)
+            state = self._get_state_js() or {}
+            name = urlsplit(state.get("imgSrc") or "").path.rsplit("/", 1)[-1]
+            match = re.match(r"I(\d+)-", name, re.I)
+            loaded = driver.execute_script("""
+                const i = document.getElementById('DocumentoImg');
+                return !!(i && i.complete && i.naturalWidth);
+            """)
+            return (loaded and match and int(match.group(1)) == target
+                    and str(state.get("pagFis")) == str(target))
+
+        WebDriverWait(self.driver, 60).until(confirm)
+        logger.info("Salto direto confirmado: página %s", target)
 
     def _get_pagina_atual_num(self) -> int:
         return _get_pagina_atual_num_impl(self.driver)
@@ -136,9 +164,11 @@ class JornalScraper:
         global_page = 1
 
         if self.pages_done:
-            global_page = max(int(p) for p in self.pages_done) + 1
+            while str(global_page) in self.pages_done:
+                global_page += 1
             logger.info(f"Retomando da página global {global_page}...")
-            self._avancar_para_pagina_global(global_page)
+            if global_page > 1:
+                self._avancar_para_pagina_global(global_page)
 
         stale_count = 0
         max_stale = 5
@@ -149,16 +179,33 @@ class JornalScraper:
                 break
 
             page_str = str(global_page)
+            # Confirma a identidade antes de usar o número global.
+            import re
+            from urllib.parse import urlsplit
+            from selenium.webdriver.support.ui import WebDriverWait
+
+            def confirm_page(driver):
+                if self._captcha_visivel():
+                    if getattr(driver, "_codex_headless", False):
+                        raise RuntimeError("CAPTCHA: execute com --no-headless")
+                    logger.warning("Resolva o CAPTCHA manualmente no navegador")
+                    while self._captcha_visivel():
+                        time.sleep(1)
+                current = self._get_state_js() or {}
+                name = urlsplit(current.get("imgSrc") or "").path.rsplit("/", 1)[-1]
+                match = re.match(r"I(\d+)-", name, re.I)
+                loaded = driver.execute_script("""
+                    const i = document.getElementById('DocumentoImg');
+                    return !!(i && i.complete && i.naturalWidth);
+                """)
+                if loaded and match and int(match.group(1)) == global_page:
+                    return current
+                return False
+
+            state = WebDriverWait(self.driver, 30).until(confirm_page)
             if page_str in self.pages_done:
                 self._proxima_pagina()
                 global_page += 1
-                continue
-
-            # Estado atual em UMA chamada JS
-            state = self._get_state_js()
-            if not state:
-                global_page += 1
-                self._proxima_pagina()
                 continue
 
             pasta_antes = state["pasta"]
