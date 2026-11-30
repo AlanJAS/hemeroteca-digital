@@ -36,10 +36,20 @@ def _salvar_json(path, data):
     temp.replace(path)
 
 
+def catalogo_disponivel():
+    """Retorna o catálogo final ou uma fotografia do progresso parcial."""
+    if ACERVOS_CACHE.exists():
+        return json.loads(ACERVOS_CACHE.read_text(encoding="utf-8"))
+    if ACERVOS_PARTIAL.exists():
+        progress = json.loads(ACERVOS_PARTIAL.read_text(encoding="utf-8"))
+        return list(progress["acervos"].values())
+    return []
+
+
 def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
     """Busca os acervos de todas as UFs disponíveis, com retomada."""
     if ACERVOS_CACHE.exists():
-        return json.loads(ACERVOS_CACHE.read_text(encoding="utf-8"))
+        return catalogo_disponivel()
 
     own_driver = driver is None
     if own_driver:
@@ -65,6 +75,13 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
             periodos = _setup_e_ler_periodos(driver, uf)
             if not periodos:
                 raise RuntimeError(f"Nenhum período encontrado para {uf}")
+            pendentes = progress.setdefault("pending_folders", {})
+            ignorados = progress.setdefault("ignored_periods", {})
+            for key in list(pendentes):
+                state, _, period = key.partition("|")
+                if state == uf and period.casefold().strip().replace(".", "") in {"si", "ni", "ano si", "ano ni"}:
+                    ignorados[key] = pendentes.pop(key)
+                    _salvar_json(ACERVOS_PARTIAL, progress)
             for periodo in periodos:
                 key = f"{uf}|{periodo}"
                 if key in done:
@@ -91,12 +108,10 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
                 logger.info("%s acervos únicos encontrados", len(acervos))
 
         pendentes = progress.get("pending_folders", {})
-        if pendentes:
-            raise RuntimeError(
-                "Catálogo parcial preservado; pastas pendentes: "
-                + ", ".join(sorted(pendentes))
-            )
         resultado = sorted(acervos.values(), key=lambda a: (a["uf"], a["nome"], a["bib"]))
+        if pendentes:
+            logger.warning("Catálogo parcial: pastas pendentes: %s", ", ".join(sorted(pendentes)))
+            return resultado
         _salvar_json(ACERVOS_CACHE, resultado)
         ACERVOS_PARTIAL.unlink(missing_ok=True)
         return resultado

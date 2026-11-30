@@ -48,14 +48,18 @@ def register_scraping_commands(cli) -> None:
     @click.option("--headless/--no-headless", default=False, help="Modo headless do Chrome (default: visual para CAPTCHA)")
     def capturar(bib, max_pages, headless):
         """Captura páginas dos jornais (scraping + download de imagens)."""
-        from src.scraping.acervos import buscar_acervos
+        from src.scraping.acervos import buscar_acervos, catalogo_disponivel
         from src.scraping.driver import create_driver
         from src.scraping.scraper import scrape_jornal
 
         driver = create_driver(headless=headless)
 
         try:
-            acervos = [{"bib": bib, "nome": f"Acervo {bib}"}] if bib else buscar_acervos(driver=driver, headless=headless)
+            acervos = [{"bib": bib, "nome": f"Acervo {bib}"}] if bib else catalogo_disponivel()
+            if not acervos and not bib:
+                acervos = buscar_acervos(driver=driver, headless=headless)
+            elif not bib:
+                console.print("[yellow]Usando catálogo disponível (pode ser parcial); execute listar para atualizar.[/yellow]")
             console.print(f"\n[bold]Capturando {len(acervos)} acervos...[/bold]\n")
 
             total_paginas = 0
