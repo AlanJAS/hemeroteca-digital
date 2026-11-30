@@ -103,6 +103,8 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
                     bib = a["bib"]
                     if bib not in acervos:
                         acervos[bib] = dict(a, uf=uf, periodo_busca=periodo)
+                    elif a.get("paginas", 0) > acervos[bib].get("paginas", 0):
+                        acervos[bib]["paginas"] = a["paginas"]
                 done.add(key)
                 progress["done"] = sorted(done)
                 _salvar_json(ACERVOS_PARTIAL, progress)
@@ -336,7 +338,37 @@ def _aguardar_resultados(driver, timeout=300):
 
 
 def _extrair_tabela(driver) -> list[dict]:
-    """Extrai bibs e metadados da tabela de resultados."""
+    """Percorre páginas da tabela; falha se a paginação não avançar."""
+    from selenium.webdriver.support.ui import WebDriverWait
+    acervos = {}
+    seen = set()
+    while True:
+        lote = _extrair_linhas(driver)
+        signature = tuple(a["bib"] for a in lote)
+        if not signature or signature in seen:
+            raise RuntimeError("Paginação vazia ou repetida")
+        seen.add(signature)
+        for a in lote:
+            acervos[a["bib"]] = a
+        buttons = driver.find_elements(By.CSS_SELECTOR, ".rgPageNext")
+        buttons = [b for b in buttons if b.is_displayed()]
+        active = [b for b in buttons if b.is_enabled()
+                  and "disabled" not in (b.get_attribute("class") or "").lower()
+                  and b.get_attribute("aria-disabled") != "true"]
+        if not active:
+            # Não certificar uma tabela com controles numéricos não tratados.
+            numeric = driver.find_elements(By.CSS_SELECTOR, ".rgNumPart a")
+            if not buttons and len(numeric) > 1:
+                raise RuntimeError("Paginação numérica não reconhecida")
+            return list(acervos.values())
+        active[0].click()
+        _aguardar_ajax(driver)
+        WebDriverWait(driver, 30).until(
+            lambda d: tuple(a["bib"] for a in _extrair_linhas(d)) != signature
+        )
+
+
+def _extrair_linhas(driver) -> list[dict]:
     acervos = []
     rows = driver.find_elements(By.CSS_SELECTOR, "tr.rgRow, tr.rgAltRow")
 
@@ -365,8 +397,10 @@ def _extrair_tabela(driver) -> list[dict]:
                 "paginas": int(paginas) if paginas.isdigit() else 0,
             })
         except Exception as e:
-            logger.debug(f"  Erro ao extrair linha: {e}")
+            raise RuntimeError("Erro ao extrair linha da tabela") from e
 
+    if len(acervos) != len(rows):
+        raise RuntimeError(f"Tabela incompleta: {len(acervos)}/{len(rows)} linhas")
     return acervos
 
 
