@@ -11,23 +11,23 @@ from src.config import CACHE_DIR
 
 logger = logging.getLogger(__name__)
 
-PROGRESS_FILE = CACHE_DIR / "pipeline_progress.json"
+PROGRESS_FILE = CACHE_DIR / "pipeline_parallel_v2.json"
 
 
-def _load_progress():
+def _load_progress(path=PROGRESS_FILE):
     """Carrega progresso do pipeline."""
-    if PROGRESS_FILE.exists():
-        with open(PROGRESS_FILE) as f:
+    if path.exists():
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     return {"done": [], "failed": []}
 
 
-def _save_progress(progress):
+def _save_progress(progress, path=PROGRESS_FILE):
     """Salva progresso do pipeline (escrita atômica via rename)."""
-    tmp = PROGRESS_FILE.with_suffix(".tmp")
-    with open(tmp, "w") as f:
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(progress, f, indent=2)
-    tmp.replace(PROGRESS_FILE)
+    tmp.replace(path)
 
 
 def _worker_process(worker_id: int, task_queue: mp.Queue, result_queue: mp.Queue,
@@ -162,13 +162,22 @@ def run_parallel_pipeline(acervos: list[dict], num_workers: int = 4,
     Returns:
         dict com progresso {"done": [...], "failed": [...]}
     """
-    progress = _load_progress()
-    done_set = set(progress["done"])
+    if max_pages:
+        progress_path = CACHE_DIR / "pipeline_parallel_test.json"
+    elif capture_only:
+        progress_path = CACHE_DIR / "pipeline_capture_v2.json"
+    else:
+        progress_path = CACHE_DIR / "pipeline_parallel_v2.json"
+    progress = _load_progress(progress_path)
+    done_set = set() if max_pages else set(progress["done"])
 
     pendentes = [a for a in acervos if a["bib"] not in done_set]
 
     if not pendentes:
         print(f"Todos os {len(acervos)} acervos já foram processados!")
+        if not capture_only and not skip_indexing and acervos:
+            from src.processing.indexer import indexar_todos
+            indexar_todos()
         return progress
 
     actual_workers = min(num_workers, len(pendentes))
@@ -225,10 +234,11 @@ def run_parallel_pipeline(acervos: list[dict], num_workers: int = 4,
                 continue
 
             if result["status"] == "done":
-                progress["done"].append(result["bib"])
-                done_set.add(result["bib"])
+                if not max_pages:
+                    progress["done"].append(result["bib"])
+                    done_set.add(result["bib"])
+                    _save_progress(progress, progress_path)
                 completed += 1
-                _save_progress(progress)
 
                 elapsed = time.time() - start_time
                 rate = completed / (elapsed / 60) if elapsed > 0 else 0
@@ -247,7 +257,7 @@ def run_parallel_pipeline(acervos: list[dict], num_workers: int = 4,
                 if result["bib"] and result["bib"] not in progress["failed"]:
                     progress["failed"].append(result["bib"])
                 failed_count += 1
-                _save_progress(progress)
+                _save_progress(progress, progress_path)
                 print(
                     f"  [W{result['worker']}] ERRO {result.get('nome', '?')[:35]:35s} "
                     f"({result.get('bib', '?')}) "
@@ -261,7 +271,7 @@ def run_parallel_pipeline(acervos: list[dict], num_workers: int = 4,
 
     except KeyboardInterrupt:
         print("\n\nInterrompido! Salvando progresso...")
-        _save_progress(progress)
+        _save_progress(progress, progress_path)
         for w in workers:
             w.terminate()
 
@@ -278,7 +288,7 @@ def run_parallel_pipeline(acervos: list[dict], num_workers: int = 4,
     print(f"{'='*60}")
 
     # Indexação final (sequencial, evita contention no SQLite do ChromaDB)
-    if not skip_indexing and completed > 0:
+    if not capture_only and not skip_indexing and completed > 0:
         print("\nIndexando no ChromaDB...")
         from src.processing.indexer import indexar_todos
         idx_stats = indexar_todos()

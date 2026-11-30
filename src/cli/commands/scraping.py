@@ -165,9 +165,9 @@ def register_scraping_commands(cli) -> None:
         from src.scraping.driver import create_driver
         from src.scraping.scraper import scrape_jornal
 
-        progress_file = CACHE_DIR / "pipeline_progress.json"
+        progress_file = CACHE_DIR / ("pipeline_serial_test.json" if max_pages else "pipeline_serial_v2.json")
         progress = load_json(progress_file, {"done": [], "failed": []})
-        done_set = set(progress["done"])
+        done_set = set() if max_pages else set(progress["done"])
 
         console.print("\n[bold]Pipeline completo (resumível)[/bold]\n")
         console.print("Etapas: Captura -> OCR -> Chunking -> Indexação\n")
@@ -217,9 +217,10 @@ def register_scraping_commands(cli) -> None:
                     console.print("  [yellow]4/4[/yellow] Indexando...")
                     console.print(f"       {indexar_acervo(bib_code)} chunks indexados")
 
-                    progress["done"].append(bib_code)
-                    done_set.add(bib_code)
-                    save_json(progress_file, progress)
+                    if not max_pages:
+                        progress["done"].append(bib_code)
+                        done_set.add(bib_code)
+                        save_json(progress_file, progress)
                     console.print(f"  [green]✓ {nome} concluído ({len(done_set)}/{len(acervos)})[/green]")
                 except Exception as exc:
                     console.print(f"  [red]ERRO FATAL em {bib_code}: {exc}[/red]")

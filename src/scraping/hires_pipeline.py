@@ -767,10 +767,8 @@ def _processar_com_driver(
     progress = _load_progress()
     failed_pages_all = sorted(set(progress["failed_pages"].get(bib, [])))
 
-    # completo quando:
-    # - não há páginas falhadas pendentes
-    # - e houve algum resultado ou havia páginas já puladas
-    complete = len(failed_pages_all) == 0 and (processadas > 0 or skipped > 0)
+    # Uma execução limitada não comprova a conclusão do acervo.
+    complete = not max_pages and len(failed_pages_all) == 0 and (processadas > 0 or skipped > 0)
 
     stats = {
         "processed": processadas,
