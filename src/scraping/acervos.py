@@ -287,7 +287,18 @@ def _aguardar_resultados(driver, timeout=300):
     texto = ""
     while time.monotonic() < deadline:
         if captcha_visivel(driver):
-            raise TimeoutError("CAPTCHA ainda visível; busca não confirmada")
+            from src.scraping.captcha import captcha_visivel
+
+            if getattr(driver, "_codex_headless", False):
+                raise RuntimeError("Execute com --no-headless")
+
+            logger.warning("Resolva o CAPTCHA manualmente.")
+            logger.warning("Aguardando sem limite de tempo...")
+
+            while captcha_visivel(driver):
+                time.sleep(1)
+
+            logger.info("CAPTCHA resolvido manualmente.")
         if "/docreader/docreader.aspx" in driver.current_url.lower():
             texto = driver.find_element(By.TAG_NAME, "body").text.strip()
             if re.search(r"(?im)^\s*folder not found\s*$", texto):
