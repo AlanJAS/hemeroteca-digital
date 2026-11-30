@@ -72,9 +72,15 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
                 logger.info("Buscando %s | %s", uf, periodo)
                 try:
                     resultados = _pesquisar_periodo(driver, periodo, uf)
+                except PastaNaoEncontrada as exc:
+                    progress.setdefault("pending_folders", {})[key] = str(exc)
+                    _salvar_json(ACERVOS_PARTIAL, progress)
+                    logger.warning("Pasta indisponível; busca adiada %s: %s", key, exc)
+                    continue
                 except TimeoutError as exc:
                     logger.error("Busca pendente %s: %s", key, exc)
                     raise
+                progress.setdefault("pending_folders", {}).pop(key, None)
                 for a in resultados:
                     bib = a["bib"]
                     if bib not in acervos:
@@ -84,6 +90,12 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
                 _salvar_json(ACERVOS_PARTIAL, progress)
                 logger.info("%s acervos únicos encontrados", len(acervos))
 
+        pendentes = progress.get("pending_folders", {})
+        if pendentes:
+            raise RuntimeError(
+                "Catálogo parcial preservado; pastas pendentes: "
+                + ", ".join(sorted(pendentes))
+            )
         resultado = sorted(acervos.values(), key=lambda a: (a["uf"], a["nome"], a["bib"]))
         _salvar_json(ACERVOS_CACHE, resultado)
         ACERVOS_PARTIAL.unlink(missing_ok=True)
@@ -232,6 +244,10 @@ def _pesquisar_periodo(driver, periodo: str, uf) -> list[dict]:
         time.sleep(1)
 
 
+class PastaNaoEncontrada(RuntimeError):
+    """DocReader informou que a pasta solicitada não existe."""
+
+
 def _extrair_docreader(driver):
     """Identifica um acervo aberto diretamente, sem tabela de resultados."""
     from urllib.parse import parse_qs, urlparse
@@ -270,6 +286,10 @@ def _aguardar_resultados(driver, timeout=300):
     while time.monotonic() < deadline:
         if captcha_visivel(driver):
             raise TimeoutError("CAPTCHA ainda visível; busca não confirmada")
+        if "/docreader/docreader.aspx" in driver.current_url.lower():
+            texto = driver.find_element(By.TAG_NAME, "body").text.strip()
+            if re.search(r"(?im)^\s*folder not found\s*$", texto):
+                raise PastaNaoEncontrada(f"{driver.current_url} | {texto[:500]}")
         if _extrair_docreader(driver):
             logger.info("Resultado direto no DocReader")
             return True
