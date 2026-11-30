@@ -156,7 +156,9 @@ def _setup_e_ler_periodos(driver, uf) -> list[str]:
     # Ler períodos disponíveis para UF (filtrar "Todos" e "n.i.")
     periodos = _telerik_get_items(driver, "PeriodoCmb3")
     periodos = [p for p in periodos
-                if not p.lower().startswith("todos") and p != "n.i."]
+                if not p.lower().startswith("todos")
+                and p.lower().strip().replace(".", "")
+                not in {"si", "ni", "ano si", "ano ni"}]
     return periodos
 
 
