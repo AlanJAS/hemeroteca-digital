@@ -9,14 +9,14 @@ import time
 from pathlib import Path
 from threading import Lock, Thread
 
-from src.config import CACHE_DIR, TEXT_DIR
+from src.config import CACHE_DIR, TEXT_DIR, ACERVOS_CACHE
 
 logger = logging.getLogger(__name__)
 _PAGE_SUFFIX_RE = re.compile(r"_(\d{5})\.json$")
 
 
 def get_total_pages(bib: str) -> int:
-    cache_file = CACHE_DIR / "acervos_brasil.json"
+    cache_file = ACERVOS_CACHE
     if not cache_file.exists():
         return 0
     try:
@@ -37,7 +37,7 @@ def get_acervo_nome(bib: str) -> str:
     título real se perde — o que quebra a ficha historiográfica e a busca por
     periódico.
     """
-    cache_file = CACHE_DIR / "acervos_brasil.json"
+    cache_file = ACERVOS_CACHE
     if cache_file.exists():
         try:
             with open(cache_file, encoding="utf-8") as fh:
@@ -299,7 +299,7 @@ def processar_todos_hires(
     if bib:
         acervos = [{"bib": bib, "nome": get_acervo_nome(bib)}]
     else:
-        cache_file = CACHE_DIR / "acervos_brasil.json"
+        cache_file = ACERVOS_CACHE
         if not cache_file.exists():
             logger.error("Cache de acervos não encontrado. Execute 'listar' primeiro.")
             return {}

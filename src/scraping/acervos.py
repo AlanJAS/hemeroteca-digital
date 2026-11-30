@@ -8,7 +8,7 @@ import time
 from selenium.webdriver.common.by import By
 from selenium.common.exceptions import NoSuchElementException
 
-from src.config import HDB_SEARCH_URL, CACHE_DIR
+from src.config import HDB_SEARCH_URL, CACHE_DIR, ACERVOS_CACHE, ACERVOS_PARTIAL
 from src.scraping.driver import create_driver
 from src.scraping.captcha import resolver_captcha
 from src.scraping.acervos_telerik import (
@@ -21,8 +21,6 @@ from src.scraping.acervos_telerik import (
 
 logger = logging.getLogger(__name__)
 
-ACERVOS_CACHE = CACHE_DIR / "acervos_brasil.json"
-ACERVOS_PARTIAL = CACHE_DIR / "acervos_brasil_partial.json"
 UFS = set("AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO".split())
 
 

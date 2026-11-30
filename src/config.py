@@ -24,7 +24,9 @@ HDB_SEARCH_URL = f"{HDB_BASE_URL}/hdb/"
 HDB_DOCREADER_URL = f"{HDB_BASE_URL}/docreader/docreader.aspx"
 
 # Estado alvo (sigla como aparece no dropdown do site)
-UF_ALVO = "PE"
+UF_ALVO = "PE"  # compatibilidade com módulos legados
+ACERVOS_CACHE = CACHE_DIR / "acervos_brasil.json"
+ACERVOS_PARTIAL = CACHE_DIR / "acervos_brasil_partial.json"
 
 # Períodos disponíveis na HDB (décadas)
 PERIODOS_HDB = [

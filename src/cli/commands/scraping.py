@@ -249,10 +249,10 @@ def register_scraping_commands(cli) -> None:
     @click.option("--capture-only", is_flag=True, help="Só capturar imagens (pular OCR/chunking para máxima velocidade)")
     def pipeline_paralelo(workers, bib, max_pages, headless, skip_indexing, capture_only):
         """Pipeline paralelo: N Chrome drivers processam acervos simultaneamente."""
-        from src.config import CACHE_DIR
+        from src.config import ACERVOS_CACHE
         from src.scraping.parallel import run_parallel_pipeline
 
-        cache_file = CACHE_DIR / "acervos_brasil.json"
+        cache_file = ACERVOS_CACHE
         if bib:
             acervos = [{"bib": bib, "nome": f"Acervo {bib}"}]
         elif cache_file.exists():
