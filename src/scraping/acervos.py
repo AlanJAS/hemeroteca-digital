@@ -299,10 +299,9 @@ def _aguardar_resultados(driver, timeout=300):
                 time.sleep(1)
 
             logger.info("CAPTCHA resolvido manualmente.")
-        if "/docreader/docreader.aspx" in driver.current_url.lower():
-            texto = driver.find_element(By.TAG_NAME, "body").text.strip()
-            if re.search(r"(?im)^\s*folder not found\s*$", texto):
-                raise PastaNaoEncontrada(f"{driver.current_url} | {texto[:500]}")
+        texto = driver.find_element(By.TAG_NAME, "body").text.strip()
+        if "folder not found" in " ".join(texto.casefold().split()):
+            raise PastaNaoEncontrada(f"{driver.current_url} | {texto[:500]}")
         if _extrair_docreader(driver):
             logger.info("Resultado direto no DocReader")
             return True
