@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 
 _SSL_CTX = ssl_context()
 
-HIRES_SIZE = "6464x8940"
+HIRES_SIZE = "Original (100%)"
 
 PROGRESS_FILE = CACHE_DIR / "hires_progress.json"
 _PROGRESS_LOCK = Lock()
@@ -568,34 +568,9 @@ def _process_page_with_retry(
                 if not _resolver_captcha(driver):
                     raise RuntimeError("captcha_nao_resolvido")
 
-            driver.execute_script(
-                """
-                var size = document.getElementById('HiddenSize');
-                if (size) size.value = arguments[0];
-                """,
-                HIRES_SIZE,
-            )
-
-            src = _wait_for_cache_url_impl(
-                driver,
-                old_src=prev_src,
-                timeout=12,
-                captcha_visible_fn=_captcha_visivel,
-                captcha_resolve_fn=lambda: _resolver_captcha(driver),
-                refresh_fn=lambda: _refresh_hires_view(driver, global_page),
-            )
-            if not src:
-                _refresh_hires_view(driver, global_page)
-                src = _wait_for_cache_url_impl(
-                    driver,
-                    old_src=prev_src,
-                    timeout=20,
-                    captcha_visible_fn=_captcha_visivel,
-                    captcha_resolve_fn=lambda: _resolver_captcha(driver),
-                    refresh_fn=lambda: _refresh_hires_view(driver, global_page),
-                )
-            if not src:
-                raise RuntimeError("cache_url_nao_carregou")
+            from src.scraping.original_image import select_original
+            from src.config import CLICK_PAUSE
+            src, dimensions = select_original(driver, global_page, CLICK_PAUSE)
 
             cookie_str, ua, referer = _get_request_context(driver)
             req = urllib.request.Request(src)
@@ -610,12 +585,23 @@ def _process_page_with_retry(
             if len(data) < 1000:
                 raise RuntimeError("imagem_muito_pequena")
 
-            tmp_path = Path(tempfile.mktemp(suffix=".jpg"))
-            tmp_path.write_bytes(data)
+            from PIL import Image
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(data)
+            with Image.open(tmp_path) as image:
+                if image.format != "JPEG" or image.size != dimensions:
+                    raise RuntimeError("imagem_fora_do_tamanho_original")
+                image.load()
 
             if img_dir:
                 img_persistent = img_dir / f"{bib}_{global_page:05d}.jpg"
-                img_persistent.write_bytes(data)
+                part = img_persistent.with_suffix(".jpg.part")
+                try:
+                    part.write_bytes(data)
+                    part.replace(img_persistent)
+                finally:
+                    part.unlink(missing_ok=True)
 
             texto = _ocr_hires(tmp_path)
             if not texto:
@@ -625,6 +611,8 @@ def _process_page_with_retry(
             metadata = {
                 "bib": bib,
                 "imagem": f"{bib}_{global_page:05d}.jpg",
+                "original_width": dimensions[0],
+                "original_height": dimensions[1],
                 "arquivo_texto": txt_path.name,
                 "caracteres": len(texto),
                 "palavras": len(texto.split()),

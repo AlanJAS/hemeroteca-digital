@@ -53,9 +53,7 @@ def refresh_hires_view(driver, *, hires_size: str, page_num: int | None = None) 
     try:
         driver.execute_script(
             """
-            var size = document.getElementById('HiddenSize');
-            if (size) size.value = arguments[0];
-
+            // Preserve the current zoom; the caller selects Original size.
             var pagFis = document.getElementById('hPagFis');
             if (pagFis && arguments[1] !== null) pagFis.value = String(arguments[1]);
 
@@ -184,7 +182,7 @@ def setup_acervo(
     acervo_setup_retries: int,
     acervo_setup_sleep: float,
 ):
-    url = f"{hdb_docreader_url}?bib={bib}"
+    url = f"{hdb_docreader_url}?bib={bib}&pagfis={start_page}"
     logger.info("Hi-res OCR: abrindo %s (%s) a partir da pág %s", nome, bib, start_page)
 
     low_res_src = None
@@ -219,16 +217,9 @@ def setup_acervo(
 
     logger.info("Low-res carregada: %s", low_res_src.split("/")[-1])
 
-    refresh_hires_view(driver, hires_size=hires_size, page_num=start_page)
-
-    first_src = wait_for_cache_url(
-        driver,
-        old_src=low_res_src,
-        timeout=30,
-        captcha_visible_fn=captcha_visivel,
-        captcha_resolve_fn=lambda: resolver_captcha(driver, captcha_visivel),
-        refresh_fn=lambda: refresh_hires_view(driver, hires_size=hires_size, page_num=start_page),
-    )
+    from src.scraping.original_image import select_original
+    from src.config import CLICK_PAUSE
+    first_src, _ = select_original(driver, start_page, CLICK_PAUSE)
     if not first_src:
         logger.error("Imagem hi-res não carregou para %s", bib)
         return low_res_src, None
