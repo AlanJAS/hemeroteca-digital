@@ -247,8 +247,7 @@ class JornalScraper:
 
         total_ed = self._get_total_paginas()
         if total_ed == 0:
-            logger.warning(f"Não foi possível determinar total de páginas para {self.bib}")
-            return []
+            raise RuntimeError(f"Não foi possível determinar total de páginas para {self.bib}")
 
         # Capturar headers HTTP uma vez
         self._refresh_http_headers()
@@ -259,16 +258,27 @@ class JornalScraper:
 
         resultados = []
         global_page = 1
-
+        complete_file = self.cache_file.with_name(f"{self.bib}_original_complete.json")
         if self.pages_done:
             while str(global_page) in self.pages_done:
                 global_page += 1
+            if complete_file.exists():
+                try:
+                    if json.loads(complete_file.read_text(encoding="utf-8"))["last_page"] == global_page - 1:
+                        logger.info("Acervo já capturado: %s", self.bib)
+                        return []
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
             logger.info(f"Retomando da página global {global_page}...")
             if global_page > 1:
+                # Confirme o último JPEG e verifique se o visor já chegou ao fim.
+                self._avancar_para_pagina_global(global_page - 1)
+                if self._fim_confirmado():
+                    self._marcar_fim(complete_file, global_page - 1)
+                    return []
                 self._avancar_para_pagina_global(global_page)
 
-        stale_count = 0
-        max_stale = 5
+        # O fim só é confirmado pelo botão desabilitado.
         save_interval = 10  # salvar cache a cada N páginas
 
         while True:
@@ -345,41 +355,13 @@ class JornalScraper:
                 logger.error(f"Erro na página {global_page} ({pasta_antes}): {e}")
                 raise
 
-            # Avançar para próxima página
+            if self._fim_confirmado():
+                self._marcar_fim(complete_file, global_page)
+                logger.info("Fim do acervo na página %s", global_page)
+                break
+            if max_pages and len(resultados) >= max_pages:
+                break
             self._proxima_pagina()
-
-            # Checar mudança de edição via JS rápido
-            try:
-                new_state = self.driver.execute_script("""
-                    var p = document.getElementById('PastaTxt');
-                    var pg = document.getElementById('PagAtualTxt');
-                    return {
-                        pasta: p ? (p.innerText || p.title || '').trim() : '',
-                        pagAtual: pg ? parseInt(pg.value) || 1 : 1
-                    };
-                """)
-                pasta_depois = new_state["pasta"]
-                pag_depois = new_state["pagAtual"]
-            except Exception:
-                pasta_depois = pasta_antes
-                pag_depois = pag_antes
-
-            if pasta_depois == pasta_antes and pag_depois == pag_antes:
-                total_ed = self._get_total_paginas()
-                if pag_antes >= total_ed:
-                    stale_count += 1
-                    if stale_count >= max_stale:
-                        logger.info(f"Fim do acervo em '{pasta_antes}' pag {pag_antes}")
-                        break
-                else:
-                    stale_count = 0
-            else:
-                stale_count = 0
-                if pasta_depois != pasta_antes:
-                    logger.info(f"  Nova edição: '{pasta_depois}'")
-                    # Atualizar headers após mudança de edição
-                    self._refresh_http_headers()
-
             global_page += 1
 
             if global_page % 50 == 0:
@@ -395,6 +377,17 @@ class JornalScraper:
         logger.info(f"Jornal {self.nome}: {len(resultados)} novas páginas "
                      f"(global: {global_page})")
         return resultados
+
+    def _fim_confirmado(self):
+        return self.driver.execute_script("""
+            const b = document.getElementById('PagPosBtn');
+            return !!(b && (b.disabled || b.getAttribute('aria-disabled') === 'true'));
+        """)
+
+    def _marcar_fim(self, path, last_page):
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps({"last_page": last_page}), encoding="utf-8")
+        temp.replace(path)
 
     def _captcha_visivel(self) -> bool:
         return captcha_visivel(self.driver)
