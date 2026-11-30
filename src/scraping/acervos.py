@@ -64,7 +64,8 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
 
         driver.get(HDB_SEARCH_URL)
         time.sleep(5)
-        resolver_captcha(driver, max_tentativas=5, timeout_manual=300)
+        if not resolver_captcha(driver, max_tentativas=5, timeout_manual=300):
+            _esperar_intervencao_manual(driver)
         _clicar_aba_local(driver)
         estados = list(dict.fromkeys(uf for uf in _telerik_get_items(driver, "UFCmb3") if uf in UFS))
         if not estados:
@@ -290,45 +291,42 @@ def _extrair_docreader(driver):
     return {"bib": bib, "nome": nome, "paginas": 0}
 
 
+def _esperar_intervencao_manual(driver):
+    from src.scraping.captcha import captcha_visivel
+    if not captcha_visivel(driver):
+        return
+    if getattr(driver, "_codex_headless", False):
+        raise RuntimeError("CAPTCHA pendente: execute com --no-headless")
+    logger.warning("Resolva o CAPTCHA manualmente; busca pausada.")
+    while captcha_visivel(driver):
+        time.sleep(1)
+
+
 def _aguardar_resultados(driver, timeout=300):
     """Retorna False somente quando a página confirma ausência de resultados."""
     from src.scraping.captcha import captcha_visivel
+    from src.scraping.resultados import ResultadoBusca, classificar_texto
 
     if captcha_visivel(driver):
         if not resolver_captcha(driver, max_tentativas=5, timeout_manual=timeout):
-            raise TimeoutError("CAPTCHA não resolvido")
+            _esperar_intervencao_manual(driver)
 
     deadline = time.monotonic() + 120
     texto = ""
     while time.monotonic() < deadline:
         if captcha_visivel(driver):
-            from src.scraping.captcha import captcha_visivel
-
-            if getattr(driver, "_codex_headless", False):
-                raise RuntimeError("Execute com --no-headless")
-
-            logger.warning("Resolva o CAPTCHA manualmente.")
-            logger.warning("Aguardando sem limite de tempo...")
-
-            while captcha_visivel(driver):
-                time.sleep(1)
-
-            logger.info("CAPTCHA resolvido manualmente.")
+            _esperar_intervencao_manual(driver)
+            deadline = time.monotonic() + 120
         texto = driver.find_element(By.TAG_NAME, "body").text.strip()
-        if "folder not found" in " ".join(texto.casefold().split()):
+        resultado = classificar_texto(texto)
+        if resultado is ResultadoBusca.PASTA_INEXISTENTE:
             raise PastaNaoEncontrada(f"{driver.current_url} | {texto[:500]}")
         if _extrair_docreader(driver):
             logger.info("Resultado direto no DocReader")
             return True
         if driver.find_elements(By.CSS_SELECTOR, "tr.rgRow, tr.rgAltRow"):
             return True
-        texto = driver.find_element(By.TAG_NAME, "body").text.strip()
-        if re.search(
-            r"nenhum(?:a)?\s+(?:registro|resultado|documento|acervo)\s+(?:encontrad[oa]|localizad[oa])"
-            r"|n[aã]o\s+(?:foram\s+)?encontrad[oa]s?\s+(?:registros|resultados|documentos|acervos)"
-            r"|no records to display",
-            texto, re.IGNORECASE,
-        ):
+        if resultado is ResultadoBusca.VAZIO:
             logger.info("Pesquisa sem resultados (confirmada pela página)")
             return False
         time.sleep(1)
