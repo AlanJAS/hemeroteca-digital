@@ -18,10 +18,8 @@ from src.scraping.driver import human_delay
 from src.scraping.captcha import captcha_visivel, resolver_captcha
 from src.scraping.scraper_support import (
     aguardar_carregamento as _aguardar_carregamento_impl,
-    create_download_pool,
     download_image_task as _download_image_task,
     fechar_dialog_copyright as _fechar_dialog_copyright_impl,
-    flush_downloads as _flush_downloads_impl,
     get_pagina_atual_num as _get_pagina_atual_num_impl,
     get_pasta_atual as _get_pasta_atual_impl,
     get_state_js as _get_state_js_impl,
@@ -43,35 +41,10 @@ class JornalScraper:
         self.jornal_img_dir.mkdir(parents=True, exist_ok=True)
         self.cache_file = CACHE_DIR / f"{bib}_original_pages.json"
         self.pages_done = self._load_original_cache()
-        # Thread pool para downloads assíncronos
-        self._download_pool = create_download_pool(max_workers=3)
-        self._download_futures = []
         # Cache de cookies/headers (evita pedir ao driver toda página)
         self._cookie_str = None
         self._user_agent = None
         self._referer = None
-
-    def _load_cache(self) -> set:
-        from PIL import Image
-
-        pages = set()
-        prefix = f"{self.bib}_"
-        for path in self.jornal_img_dir.glob(f"{prefix}*.jpg"):
-            number = path.stem[len(prefix):]
-            if not number.isdigit() or int(number) < 1:
-                continue
-            try:
-                with Image.open(path) as img:
-                    img.verify()
-                with Image.open(path) as img:
-                    img.load()
-                pages.add(str(int(number)))
-            except Exception:
-                from uuid import uuid4
-                invalid = path.with_name(f"{path.name}.{uuid4().hex}.invalid")
-                path.rename(invalid)
-                logger.warning("Imagem inválida preservada: %s", invalid)
-        return pages
 
     def _save_cache(self):
         temp = self.cache_file.with_suffix(".tmp")
@@ -184,11 +157,6 @@ class JornalScraper:
         except Exception:
             pass
 
-    def _flush_downloads(self):
-        """Aguarda downloads pendentes terminarem."""
-        _flush_downloads_impl(self._download_futures)
-        self._download_futures.clear()
-
     def _get_pasta_atual(self) -> str:
         return _get_pasta_atual_impl(self.driver)
 
@@ -278,9 +246,6 @@ class JornalScraper:
                     return []
                 self._avancar_para_pagina_global(global_page)
 
-        # O fim só é confirmado pelo botão desabilitado.
-        save_interval = 10  # salvar cache a cada N páginas
-
         while True:
             if max_pages and len(resultados) >= max_pages:
                 break
@@ -366,13 +331,8 @@ class JornalScraper:
 
             if global_page % 50 == 0:
                 self._resolver_captcha()
-                # Limpar futures já concluídas
-                self._download_futures = [f for f in self._download_futures if not f.done()]
 
-        # Salvar cache final e aguardar downloads pendentes
         self._save_cache()
-        self._flush_downloads()
-        self._download_pool.shutdown(wait=False)
 
         logger.info(f"Jornal {self.nome}: {len(resultados)} novas páginas "
                      f"(global: {global_page})")
