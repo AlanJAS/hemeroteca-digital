@@ -87,11 +87,11 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
                     continue
                 logger.info("Buscando %s | %s", uf, periodo)
                 try:
-                    resultados = _pesquisar_periodo(driver, periodo, uf)
-                except PastaNaoEncontrada as exc:
+                    resultados = _pesquisar_com_retentativas(driver, periodo, uf)
+                except (PastaNaoEncontrada, ListaExpirada) as exc:
                     progress.setdefault("pending_folders", {})[key] = str(exc)
                     _salvar_json(ACERVOS_PARTIAL, progress)
-                    logger.warning("Pasta indisponível; busca adiada %s: %s", key, exc)
+                    logger.warning("Resultados indisponíveis; busca adiada %s: %s", key, exc)
                     continue
                 except TimeoutError as exc:
                     logger.error("Busca pendente %s: %s", key, exc)
@@ -266,6 +266,34 @@ class PastaNaoEncontrada(RuntimeError):
     """DocReader informou que a pasta solicitada não existe."""
 
 
+class ListaExpirada(RuntimeError):
+    """A lista temporária de resultados não está mais no servidor."""
+
+
+def _pesquisar_com_retentativas(driver, periodo, uf, max_tentativas=3):
+    for tentativa in range(1, max_tentativas + 1):
+        try:
+            return _pesquisar_periodo(driver, periodo, uf)
+        except ListaExpirada:
+            logger.warning("Lista expirada %s | %s (%d/%d)",
+                           uf, periodo, tentativa, max_tentativas)
+            if tentativa == max_tentativas:
+                raise
+            time.sleep(5 * tentativa)
+
+
+def _classificar_pagina_resultados(driver):
+    from src.scraping.resultados import ResultadoBusca, classificar_texto
+
+    texto = driver.find_element(By.TAG_NAME, "body").text.strip()
+    resultado = classificar_texto(texto)
+    if resultado is ResultadoBusca.LISTA_EXPIRADA:
+        raise ListaExpirada(f"{driver.current_url} | {texto[:500]}")
+    if resultado is ResultadoBusca.PASTA_INEXISTENTE:
+        raise PastaNaoEncontrada(f"{driver.current_url} | {texto[:500]}")
+    return resultado, texto
+
+
 def _extrair_docreader(driver):
     """Identifica um acervo aberto diretamente, sem tabela de resultados."""
     from urllib.parse import parse_qs, urlparse
@@ -305,7 +333,7 @@ def _esperar_intervencao_manual(driver):
 def _aguardar_resultados(driver, timeout=300):
     """Retorna False somente quando a página confirma ausência de resultados."""
     from src.scraping.captcha import captcha_visivel
-    from src.scraping.resultados import ResultadoBusca, classificar_texto
+    from src.scraping.resultados import ResultadoBusca
 
     if captcha_visivel(driver):
         if not resolver_captcha(driver, max_tentativas=5, timeout_manual=timeout):
@@ -317,10 +345,7 @@ def _aguardar_resultados(driver, timeout=300):
         if captcha_visivel(driver):
             _esperar_intervencao_manual(driver)
             deadline = time.monotonic() + 120
-        texto = driver.find_element(By.TAG_NAME, "body").text.strip()
-        resultado = classificar_texto(texto)
-        if resultado is ResultadoBusca.PASTA_INEXISTENTE:
-            raise PastaNaoEncontrada(f"{driver.current_url} | {texto[:500]}")
+        resultado, texto = _classificar_pagina_resultados(driver)
         if _extrair_docreader(driver):
             logger.info("Resultado direto no DocReader")
             return True
@@ -332,7 +357,7 @@ def _aguardar_resultados(driver, timeout=300):
         time.sleep(1)
 
     logger.error("Página de resultados: %s | %s", driver.title, texto[:500])
-    raise TimeoutError("Timeout aguardando resultados após CAPTCHA")
+    raise TimeoutError("Timeout aguardando resultados da pesquisa")
 
 
 def _extrair_tabela(driver) -> list[dict]:
@@ -341,6 +366,7 @@ def _extrair_tabela(driver) -> list[dict]:
     acervos = {}
     seen = set()
     while True:
+        _classificar_pagina_resultados(driver)
         lote = _extrair_linhas(driver)
         signature = tuple(a["bib"] for a in lote)
         if not signature or signature in seen:
@@ -361,9 +387,12 @@ def _extrair_tabela(driver) -> list[dict]:
             return list(acervos.values())
         active[0].click()
         _aguardar_ajax(driver)
-        WebDriverWait(driver, 30).until(
-            lambda d: tuple(a["bib"] for a in _extrair_linhas(d)) != signature
-        )
+        def pagina_avancou(d):
+            _classificar_pagina_resultados(d)
+            atual = tuple(a["bib"] for a in _extrair_linhas(d))
+            return bool(atual) and atual != signature
+
+        WebDriverWait(driver, 30).until(pagina_avancou)
 
 
 def _extrair_linhas(driver) -> list[dict]:

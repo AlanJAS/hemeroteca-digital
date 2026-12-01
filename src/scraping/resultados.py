@@ -5,12 +5,15 @@ from enum import Enum, auto
 
 class ResultadoBusca(Enum):
     PASTA_INEXISTENTE = auto()
+    LISTA_EXPIRADA = auto()
     VAZIO = auto()
     INDEFINIDO = auto()
 
 
 def classificar_texto(texto):
     normalizado = " ".join(texto.casefold().split())
+    if "this temporary list is no longer on the server" in normalizado:
+        return ResultadoBusca.LISTA_EXPIRADA
     if "folder not found" in normalizado:
         return ResultadoBusca.PASTA_INEXISTENTE
     if re.search(
