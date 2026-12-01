@@ -367,18 +367,41 @@ def _aguardar_resultados(driver, timeout=300):
     raise TimeoutError("Timeout aguardando resultados da pesquisa")
 
 
+def _indice_pagina(driver):
+    """Índice da página ativa, independente dos BIBs exibidos."""
+    return _eval_js(driver, """
+        var rows = document.querySelector('tr.rgRow, tr.rgAltRow');
+        var grid = rows && rows.closest('.RadGrid');
+        if (!grid) return null;
+        var c = window.$find && $find(grid.id);
+        if (c && c.get_masterTableView) {
+            var view = c.get_masterTableView();
+            if (view && view.get_currentPageIndex) {
+                var n = view.get_currentPageIndex();
+                if (Number.isInteger(n) && n >= 0) return n;
+            }
+        }
+        var selected = grid.querySelector('.rgNumPart .rgCurrentPage');
+        var text = selected && selected.textContent.trim();
+        return text && /^[0-9]+$/.test(text) ? Number(text) - 1 : null;
+    """)
+
+
 def _extrair_tabela(driver) -> list[dict]:
     """Percorre páginas da tabela; falha se a paginação não avançar."""
     from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.common.exceptions import StaleElementReferenceException
     acervos = {}
     seen = set()
     while True:
         _classificar_pagina_resultados(driver)
         lote = _extrair_linhas(driver)
         signature = tuple(a["bib"] for a in lote)
-        if not signature or signature in seen:
-            raise RuntimeError("Paginação vazia ou repetida")
-        seen.add(signature)
+        indice = _indice_pagina(driver)
+        chave = ("pagina", indice) if indice is not None else ("bibs", signature)
+        if not signature or chave in seen:
+            raise TimeoutError("Paginação vazia ou repetida")
+        seen.add(chave)
         for a in lote:
             acervos[a["bib"]] = a
         buttons = driver.find_elements(By.CSS_SELECTOR, ".rgPageNext")
@@ -392,20 +415,35 @@ def _extrair_tabela(driver) -> list[dict]:
             if not buttons and len(numeric) > 1:
                 raise RuntimeError("Paginação numérica não reconhecida")
             return list(acervos.values())
+        logger.info("Paginação: índice=%s, lote=%d, BIBs únicos=%d",
+                    indice, len(signature), len(acervos))
         active[0].click()
         _aguardar_ajax(driver)
         def pagina_avancou(d):
             _classificar_pagina_resultados(d)
+            if _eval_js(d, "try { return Sys.WebForms.PageRequestManager.getInstance()"
+                        ".get_isInAsyncPostBack(); } catch(e) { return false; }"):
+                return False
+            if any(e.is_displayed() for e in d.find_elements(By.CSS_SELECTOR, ".raDiv")):
+                return False
+            novo = _indice_pagina(d)
+            if indice is not None and novo != indice + 1:
+                return False
             atual = tuple(a["bib"] for a in _extrair_linhas(d))
-            return bool(atual) and atual != signature
+            if not atual:
+                return False
+            return (novo == indice + 1) if indice is not None else atual != signature
 
         from selenium.common.exceptions import TimeoutException
         try:
-            WebDriverWait(driver, 30).until(pagina_avancou)
+            WebDriverWait(driver, 30, ignored_exceptions=(
+                StaleElementReferenceException,
+            )).until(pagina_avancou)
         except TimeoutException as exc:
             raise TimeoutError(
                 f"Paginação não avançou após 30 s | página {len(seen)} | "
-                f"{len(signature)} BIBs | {driver.current_url}"
+                f"{len(signature)} BIBs | índice anterior={indice} | "
+                f"índice atual={_indice_pagina(driver)} | {driver.current_url}"
             ) from exc
 
 
