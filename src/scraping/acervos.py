@@ -94,8 +94,10 @@ def buscar_acervos(driver=None, headless: bool = False) -> list[dict]:
                     logger.warning("Resultados indisponíveis; busca adiada %s: %s", key, exc)
                     continue
                 except TimeoutError as exc:
-                    logger.error("Busca pendente %s: %s", key, exc)
-                    raise
+                    progress.setdefault("pending_folders", {})[key] = str(exc)
+                    _salvar_json(ACERVOS_PARTIAL, progress)
+                    logger.warning("Busca adiada %s: %s", key, exc)
+                    continue
                 progress.setdefault("pending_folders", {}).pop(key, None)
                 for a in resultados:
                     bib = a["bib"]
@@ -303,7 +305,7 @@ def _extrair_docreader(driver):
         return None
 
     bib = parse_qs(url.query).get("bib", [""])[0]
-    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)*", bib):
+    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)*[xX]?", bib):
         return None
 
     titulo = driver.title.strip()
@@ -356,7 +358,8 @@ def _aguardar_resultados(driver, timeout=300):
             return False
         time.sleep(1)
 
-    logger.error("Página de resultados: %s | %s", driver.title, texto[:500])
+    logger.error("Página de resultados: %s | %s | %s",
+                 driver.current_url, driver.title, texto[:500])
     raise TimeoutError("Timeout aguardando resultados da pesquisa")
 
 
