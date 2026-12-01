@@ -273,13 +273,17 @@ class ListaExpirada(RuntimeError):
 
 
 def _pesquisar_com_retentativas(driver, periodo, uf, max_tentativas=3):
+    from selenium.common.exceptions import TimeoutException
+
     for tentativa in range(1, max_tentativas + 1):
         try:
             return _pesquisar_periodo(driver, periodo, uf)
-        except ListaExpirada:
-            logger.warning("Lista expirada %s | %s (%d/%d)",
-                           uf, periodo, tentativa, max_tentativas)
+        except (ListaExpirada, TimeoutError, TimeoutException) as exc:
+            logger.warning("Falha temporária %s | %s (%d/%d): %s",
+                           uf, periodo, tentativa, max_tentativas, exc)
             if tentativa == max_tentativas:
+                if isinstance(exc, TimeoutException):
+                    raise TimeoutError(f"Timeout Selenium: {uf} | {periodo}") from exc
                 raise
             time.sleep(5 * tentativa)
 
@@ -395,7 +399,14 @@ def _extrair_tabela(driver) -> list[dict]:
             atual = tuple(a["bib"] for a in _extrair_linhas(d))
             return bool(atual) and atual != signature
 
-        WebDriverWait(driver, 30).until(pagina_avancou)
+        from selenium.common.exceptions import TimeoutException
+        try:
+            WebDriverWait(driver, 30).until(pagina_avancou)
+        except TimeoutException as exc:
+            raise TimeoutError(
+                f"Paginação não avançou após 30 s | página {len(seen)} | "
+                f"{len(signature)} BIBs | {driver.current_url}"
+            ) from exc
 
 
 def _extrair_linhas(driver) -> list[dict]:
