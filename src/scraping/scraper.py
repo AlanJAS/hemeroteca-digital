@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from src.config import (
     IMAGES_DIR,
     CACHE_DIR,
     CLICK_PAUSE,
+    IMPLICIT_WAIT,
 )
 from src.scraping.driver import human_delay
 from src.scraping.captcha import captcha_visivel, resolver_captcha
@@ -35,6 +37,22 @@ logger = logging.getLogger(__name__)
 # Quantos downloads de imagem podem ficar em andamento enquanto o navegador
 # já prepara a(s) página(s) seguinte(s). 1 = comportamento síncrono original.
 MAX_DOWNLOADS_PARALELOS = max(1, int(os.environ.get("HDB_DOWNLOADS_PARALELOS", "3")))
+
+
+@contextmanager
+def _sem_implicit_wait(driver):
+    """Desliga o implicit wait do Selenium durante o bloco.
+
+    Com implicit wait ligado, cada find_elements por um elemento AUSENTE (ex.: o
+    aviso de copyright quando não há aviso) espera IMPLICIT_WAIT segundos inteiros
+    antes de devolver lista vazia. O código de captura já usa WebDriverWait.
+    Não aninhar: ao sair, restaura IMPLICIT_WAIT.
+    """
+    driver.implicitly_wait(0)
+    try:
+        yield
+    finally:
+        driver.implicitly_wait(IMPLICIT_WAIT)
 
 
 class JornalScraper:
@@ -438,7 +456,8 @@ class JornalScraper:
                         return current
                     return False
 
-                state = WebDriverWait(self.driver, 30).until(confirm_page)
+                with _sem_implicit_wait(self.driver):
+                    state = WebDriverWait(self.driver, 30).until(confirm_page)
                 if page_str in self.pages_done:
                     self._proxima_pagina()
                     global_page += 1
@@ -471,8 +490,9 @@ class JornalScraper:
                     # concluída (cache) depois que o download for validado.
                     img_file = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
                     t_prep = time.perf_counter()
-                    qualidade, dimensions, tarefa = self._capturar_original(
-                        img_file, global_page, pool)
+                    with _sem_implicit_wait(self.driver):
+                        qualidade, dimensions, tarefa = self._capturar_original(
+                            img_file, global_page, pool)
                     logger.info("Página %s preparada em %.1fs (download em segundo plano)",
                                 global_page, time.perf_counter() - t_prep)
                     metadata.update(qualidade)
@@ -552,7 +572,8 @@ class JornalScraper:
         _navegar_para_pagina_impl(self.driver, num_pagina, self._aguardar_carregamento)
 
     def _proxima_pagina(self):
-        _proxima_pagina_impl(self.driver, CLICK_PAUSE, self._aguardar_carregamento)
+        with _sem_implicit_wait(self.driver):
+            _proxima_pagina_impl(self.driver, CLICK_PAUSE, self._aguardar_carregamento)
 
     def _aguardar_carregamento(self, timeout: int = 10):
         _aguardar_carregamento_impl(self.driver, timeout=timeout)
