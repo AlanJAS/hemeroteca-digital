@@ -15,13 +15,22 @@ console = Console()
 
 def configure_logging() -> logging.Logger:
     log_file = LOGS_DIR / f"hemeroteca_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+    console_handler = RichHandler(
+        console=console,
+        show_path=False,
+        markup=False,
+        log_time_format="[%d/%m/%Y %H:%M:%S]",
+    )
+    console_handler.setFormatter(logging.Formatter("%(message)s"))
+
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter(
+        "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    ))
+
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        handlers=[
-            RichHandler(console=console, show_path=False, markup=False),
-            logging.FileHandler(log_file, encoding="utf-8"),
-        ],
+        handlers=[console_handler, file_handler],
     )
 
     for noisy in ("httpx", "httpcore", "huggingface_hub", "sentence_transformers", "chromadb"):
