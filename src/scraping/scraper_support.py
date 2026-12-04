@@ -11,7 +11,10 @@ from concurrent.futures import ThreadPoolExecutor
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import (
+    ElementNotInteractableException, ElementClickInterceptedException,
+    NoSuchFrameException, StaleElementReferenceException, TimeoutException,
+)
 
 from src.scraping.tls import ssl_context
 
@@ -93,26 +96,37 @@ def get_state_js(driver):
 
 
 def fechar_dialog_copyright(driver):
-    try:
-        iframes = driver.find_elements(By.NAME, "PesqOpniaoRadWindow")
-        if iframes:
-            parent = iframes[0].find_element(By.XPATH, "./../../..")
-            close_btns = parent.find_elements(By.CSS_SELECTOR, "a.rwCloseButton, a[title='Close']")
-            if close_btns:
-                driver.execute_script("arguments[0].click();", close_btns[0])
-                time.sleep(0.5)
-                return
+    """Fecha o aviso pelo botão Ok, inclusive quando está em um iframe."""
+    driver.switch_to.default_content()
 
-        driver.execute_cdp_cmd(
-            "Runtime.evaluate",
-            {
-                "expression": "var wnd = $find('PesqOpniaoRadWindow'); if (wnd) wnd.close();",
-                "returnByValue": True,
-            },
-        )
-        time.sleep(0.5)
-    except Exception:
-        pass
+    def clicar_ok():
+        for button in driver.find_elements(By.ID, "FecharBtn"):
+            if button.is_displayed() and button.is_enabled():
+                button.click()
+                logger.info("Aviso de direitos autorais exibido e fechado")
+                return True
+        return False
+
+    try:
+        if clicar_ok():
+            return True
+        for frame in driver.find_elements(By.TAG_NAME, "iframe"):
+            try:
+                if not frame.is_displayed():
+                    continue
+                driver.switch_to.frame(frame)
+                if clicar_ok():
+                    return True
+            except (NoSuchFrameException, StaleElementReferenceException):
+                continue
+            finally:
+                driver.switch_to.default_content()
+        return False
+    except (ElementNotInteractableException, ElementClickInterceptedException,
+            StaleElementReferenceException):
+        return False
+    finally:
+        driver.switch_to.default_content()
 
 
 def get_total_paginas(driver) -> int:
