@@ -104,28 +104,47 @@ class JornalScraper:
             ElementNotInteractableException, ElementClickInterceptedException,
             StaleElementReferenceException, TimeoutException,
         )
-        from selenium.webdriver.support import expected_conditions as EC
+        zoom_diagnostico = {}
 
         def clicar_zoom(driver):
             manual()
-            self._fechar_dialog_copyright()
+            zoom_diagnostico["aviso_fechado"] = self._fechar_dialog_copyright()
             avisos = driver.find_elements(
                 By.ID, "RadWindowWrapper_PesqOpniaoRadWindow"
             )
-            if any(aviso.is_displayed() for aviso in avisos):
+            zoom_diagnostico["aviso_visivel"] = any(
+                aviso.is_displayed() for aviso in avisos
+            )
+            botoes = driver.find_elements(By.ID, "Zoom100Btn")
+            zoom_diagnostico["zoom"] = [
+                {"visivel": b.is_displayed(), "habilitado": b.is_enabled(),
+                 "html": b.get_attribute("outerHTML")}
+                for b in botoes
+            ]
+            if zoom_diagnostico["aviso_visivel"]:
                 return False
-            button = EC.element_to_be_clickable((By.ID, "Zoom100Btn"))(driver)
-            if not button:
-                return False
-            button.click()
-            return True
+            for button in botoes:
+                if button.is_displayed() and button.is_enabled():
+                    try:
+                        button.click()
+                        return True
+                    except (ElementNotInteractableException,
+                            ElementClickInterceptedException,
+                            StaleElementReferenceException) as exc:
+                        zoom_diagnostico["erro_click"] = str(exc)
+            return False
 
-        WebDriverWait(
-            self.driver, 15,
-            ignored_exceptions=(ElementNotInteractableException,
-                                ElementClickInterceptedException,
-                                StaleElementReferenceException),
-        ).until(clicar_zoom)
+        try:
+            WebDriverWait(
+                self.driver, 15,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(clicar_zoom)
+        except TimeoutException as exc:
+            logger.error("Timeout zoom: bib=%s página=%s diagnóstico=%r",
+                         self.bib, global_page, zoom_diagnostico)
+            raise TimeoutException(
+                f"Zoom100Btn indisponível: {zoom_diagnostico}"
+            ) from exc
         time.sleep(CLICK_PAUSE)
         self._aguardar_carregamento()
 
