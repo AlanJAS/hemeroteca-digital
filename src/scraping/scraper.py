@@ -2,7 +2,9 @@
 
 import json
 import logging
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from selenium.webdriver.common.by import By
@@ -29,6 +31,11 @@ from src.scraping.scraper_support import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Quantos downloads de imagem podem ficar em andamento enquanto o navegador
+# já prepara a(s) página(s) seguinte(s). 1 = comportamento síncrono original.
+MAX_DOWNLOADS_PARALELOS = max(1, int(os.environ.get("HDB_DOWNLOADS_PARALELOS", "3")))
+
 
 class JornalScraper:
     """Scraper para um jornal específico da HDB."""
@@ -86,10 +93,65 @@ class JornalScraper:
             number += 1
         return prefix
 
-    def _capturar_original(self, path, global_page):
+    def _baixar_e_validar(self, src, path, dimensions, cookie_str, user_agent, referer):
+        """Baixa e valida o JPEG. Roda em thread: não toca em estado compartilhado."""
+        from PIL import Image
+
+        t0 = time.perf_counter()
+        temp = path.with_suffix(".jpg.part")
+        temp.unlink(missing_ok=True)
+        try:
+            saved = _download_image_task(src, temp, cookie_str, user_agent, referer)
+            if not saved:
+                raise RuntimeError(f"Download falhou: {path}")
+            with Image.open(temp) as img:
+                if img.format != "JPEG" or img.size != tuple(dimensions):
+                    raise RuntimeError(f"Imagem fora do tamanho original: {path}")
+                img.verify()
+            with Image.open(temp) as img:
+                img.load()
+            temp.replace(path)
+            logger.info("Imagem: %s (%sx%s) download+validação %.1fs",
+                        path.name, *dimensions, time.perf_counter() - t0)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _coletar_downloads(self, pendentes, limite=0):
+        """Finaliza downloads concluídos, em ordem; bloqueia até restarem <= limite."""
+        while pendentes:
+            pagina, dimensoes, tarefa = pendentes[0]
+            if len(pendentes) <= limite and tarefa is not None and not tarefa.done():
+                break
+            pendentes.pop(0)
+            if tarefa is not None:
+                tarefa.result()  # propaga erro do download/validação
+            self._original_sizes[str(pagina)] = list(dimensoes)
+            self.pages_done.add(str(pagina))
+            self._save_cache()
+
+    def _descartar_downloads(self, pendentes):
+        """Em caso de erro: registra o que já terminou bem e ignora o resto."""
+        for pagina, dimensoes, tarefa in pendentes:
+            try:
+                if tarefa is not None:
+                    tarefa.result()
+            except Exception as exc:
+                logger.warning("Download pendente da página %s falhou: %s", pagina, exc)
+                continue
+            self._original_sizes[str(pagina)] = list(dimensoes)
+            self.pages_done.add(str(pagina))
+        pendentes.clear()
+        self._save_cache()
+
+    def _capturar_original(self, path, global_page, pool):
+        """Prepara a página em tamanho original e agenda o download em segundo plano.
+
+        Retorna (qualidade, dimensions, tarefa). `tarefa` é None se a imagem já
+        estava em cache; senão, um Future que deve ser aguardado antes de
+        registrar a página como concluída.
+        """
         import re
         from urllib.parse import urlsplit
-        from PIL import Image
         from selenium.webdriver.support.ui import WebDriverWait
 
         def manual():
@@ -236,27 +298,14 @@ class JornalScraper:
             "resolucao_original": dimensions == original_dimensions,
         }
         if self._original_sizes.get(str(global_page)) == list(dimensions):
-            return qualidade
+            return qualidade, dimensions, None
         self._refresh_http_headers()
-        temp = path.with_suffix(".jpg.part")
-        temp.unlink(missing_ok=True)
-        try:
-            saved = _download_image_task(src, temp, self._cookie_str,
-                                         self._user_agent, self._referer)
-            if not saved:
-                raise RuntimeError(f"Download falhou: {path}")
-            with Image.open(temp) as img:
-                if img.format != "JPEG" or img.size != dimensions:
-                    raise RuntimeError(f"Imagem fora do tamanho original: {path}")
-                img.verify()
-            with Image.open(temp) as img:
-                img.load()
-            temp.replace(path)
-            self._original_sizes[str(global_page)] = list(dimensions)
-            logger.info("Imagem: %s (%sx%s)", path.name, *dimensions)
-            return qualidade
-        finally:
-            temp.unlink(missing_ok=True)
+        # Download em segundo plano: o navegador já pode seguir para a próxima página.
+        tarefa = pool.submit(
+            self._baixar_e_validar, src, path, dimensions,
+            self._cookie_str, self._user_agent, self._referer,
+        )
+        return qualidade, dimensions, tarefa
 
     def _refresh_http_headers(self):
         """Atualiza cookies/headers do driver (chamar 1x por acervo ou após CAPTCHA)."""
@@ -357,91 +406,112 @@ class JornalScraper:
                     return []
                 self._avancar_para_pagina_global(global_page)
 
-        while True:
-            if max_pages and len(resultados) >= max_pages:
-                break
+        import re
+        from urllib.parse import urlsplit
+        from selenium.webdriver.support.ui import WebDriverWait
 
-            page_str = str(global_page)
-            # Confirma a identidade antes de usar o número global.
-            import re
-            from urllib.parse import urlsplit
-            from selenium.webdriver.support.ui import WebDriverWait
+        pool = ThreadPoolExecutor(max_workers=MAX_DOWNLOADS_PARALELOS)
+        pendentes = []  # (global_page, dimensions, future)
+        try:
+            while True:
+                if max_pages and len(resultados) >= max_pages:
+                    break
 
-            def confirm_page(driver):
-                if self._captcha_visivel():
-                    if getattr(driver, "_codex_headless", False):
-                        raise RuntimeError("CAPTCHA: execute com --no-headless")
-                    logger.warning("Resolva o CAPTCHA manualmente no navegador")
-                    while self._captcha_visivel():
-                        time.sleep(1)
-                current = self._get_state_js() or {}
-                name = urlsplit(current.get("imgSrc") or "").path.rsplit("/", 1)[-1]
-                match = re.match(r"I(\d+)-", name, re.I)
-                loaded = driver.execute_script("""
-                    const i = document.getElementById('DocumentoImg');
-                    return !!(i && i.complete && i.naturalWidth);
-                """)
-                if loaded and match and int(match.group(1)) == global_page:
-                    return current
-                return False
+                page_str = str(global_page)
 
-            state = WebDriverWait(self.driver, 30).until(confirm_page)
-            if page_str in self.pages_done:
+                # Confirma a identidade antes de usar o número global.
+                def confirm_page(driver):
+                    if self._captcha_visivel():
+                        if getattr(driver, "_codex_headless", False):
+                            raise RuntimeError("CAPTCHA: execute com --no-headless")
+                        logger.warning("Resolva o CAPTCHA manualmente no navegador")
+                        while self._captcha_visivel():
+                            time.sleep(1)
+                    current = self._get_state_js() or {}
+                    name = urlsplit(current.get("imgSrc") or "").path.rsplit("/", 1)[-1]
+                    match = re.match(r"I(\d+)-", name, re.I)
+                    loaded = driver.execute_script("""
+                        const i = document.getElementById('DocumentoImg');
+                        return !!(i && i.complete && i.naturalWidth);
+                    """)
+                    if loaded and match and int(match.group(1)) == global_page:
+                        return current
+                    return False
+
+                state = WebDriverWait(self.driver, 30).until(confirm_page)
+                if page_str in self.pages_done:
+                    self._proxima_pagina()
+                    global_page += 1
+                    continue
+
+                pasta_antes = state["pasta"]
+                pag_antes = state["pagAtual"]
+
+                try:
+                    metadata = {
+                        "bib": self.bib,
+                        "jornal": self.nome,
+                        "pagina": global_page,
+                        "pagina_fisica": state["pagFis"],
+                        "pasta": pasta_antes,
+                        "link": f"{HDB_BASE_URL}/docreader/{self.bib}/{pag_antes}",
+                    }
+
+                    # Parsear ano/edição da pasta
+                    parts = pasta_antes.split("\\")
+                    if len(parts) >= 2:
+                        metadata["ano"] = parts[0].strip()
+                        metadata["edicao"] = parts[1].strip()
+                    else:
+                        metadata["ano"] = pasta_antes
+                        metadata["edicao"] = ""
+
+                    # O navegador prepara a página em tamanho original; o download
+                    # do JPEG segue em segundo plano. A página só é registrada como
+                    # concluída (cache) depois que o download for validado.
+                    img_file = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
+                    t_prep = time.perf_counter()
+                    qualidade, dimensions, tarefa = self._capturar_original(
+                        img_file, global_page, pool)
+                    logger.info("Página %s preparada em %.1fs (download em segundo plano)",
+                                global_page, time.perf_counter() - t_prep)
+                    metadata.update(qualidade)
+                    metadata["imagem"] = str(img_file)
+
+                    resultados.append(metadata)
+                    pendentes.append((global_page, dimensions, tarefa))
+
+                    if len(resultados) % 100 == 0:
+                        logger.info(f"  [{self.bib}] {len(resultados)} pgs "
+                                     f"(#{global_page}, {pasta_antes})")
+
+                except Exception as e:
+                    logger.error(f"Erro na página {global_page} ({pasta_antes}): {e}")
+                    raise
+
+                # Mantém no máximo MAX_DOWNLOADS_PARALELOS downloads em andamento.
+                self._coletar_downloads(pendentes, limite=MAX_DOWNLOADS_PARALELOS - 1)
+
+                if self._fim_confirmado():
+                    self._coletar_downloads(pendentes, limite=0)
+                    self._marcar_fim(complete_file, global_page)
+                    logger.info("Fim do acervo na página %s", global_page)
+                    break
+                if max_pages and len(resultados) >= max_pages:
+                    break
                 self._proxima_pagina()
                 global_page += 1
-                continue
 
-            pasta_antes = state["pasta"]
-            pag_antes = state["pagAtual"]
+                if global_page % 50 == 0:
+                    self._coletar_downloads(pendentes, limite=0)
+                    self._resolver_captcha()
 
-            try:
-                # Extrair metadata + enfileirar download em paralelo
-                metadata = {
-                    "bib": self.bib,
-                    "jornal": self.nome,
-                    "pagina": global_page,
-                    "pagina_fisica": state["pagFis"],
-                    "pasta": pasta_antes,
-                    "link": f"{HDB_BASE_URL}/docreader/{self.bib}/{pag_antes}",
-                }
-
-                # Parsear ano/edição da pasta
-                parts = pasta_antes.split("\\")
-                if len(parts) >= 2:
-                    metadata["ano"] = parts[0].strip()
-                    metadata["edicao"] = parts[1].strip()
-                else:
-                    metadata["ano"] = pasta_antes
-                    metadata["edicao"] = ""
-
-                # Captura síncrona, em tamanho original, antes de registrar progresso.
-                img_file = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
-                metadata.update(self._capturar_original(img_file, global_page))
-                metadata["imagem"] = str(img_file)
-
-                resultados.append(metadata)
-                self.pages_done.add(page_str)
-                self._save_cache()
-
-                if len(resultados) % 100 == 0:
-                    logger.info(f"  [{self.bib}] {len(resultados)} pgs "
-                                 f"(#{global_page}, {pasta_antes})")
-
-            except Exception as e:
-                logger.error(f"Erro na página {global_page} ({pasta_antes}): {e}")
-                raise
-
-            if self._fim_confirmado():
-                self._marcar_fim(complete_file, global_page)
-                logger.info("Fim do acervo na página %s", global_page)
-                break
-            if max_pages and len(resultados) >= max_pages:
-                break
-            self._proxima_pagina()
-            global_page += 1
-
-            if global_page % 50 == 0:
-                self._resolver_captcha()
+            self._coletar_downloads(pendentes, limite=0)
+        except BaseException:
+            self._descartar_downloads(pendentes)
+            raise
+        finally:
+            pool.shutdown(wait=True)
 
         self._save_cache()
 
