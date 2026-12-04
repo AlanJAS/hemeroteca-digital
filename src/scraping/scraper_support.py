@@ -13,7 +13,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.common.exceptions import (
     ElementNotInteractableException, ElementClickInterceptedException,
-    NoSuchFrameException, StaleElementReferenceException, TimeoutException,
+    NoSuchElementException, NoSuchFrameException, StaleElementReferenceException, TimeoutException,
 )
 
 from src.scraping.tls import ssl_context
@@ -96,34 +96,25 @@ def get_state_js(driver):
 
 
 def fechar_dialog_copyright(driver):
-    """Fecha o aviso pelo botão Ok, inclusive quando está em um iframe."""
+    """Fecha o aviso visível pelo botão Ok do RadWindow."""
     driver.switch_to.default_content()
-
-    def clicar_ok():
-        for button in driver.find_elements(By.ID, "FecharBtn"):
-            if button.is_displayed() and button.is_enabled():
-                button.click()
-                logger.info("Aviso de direitos autorais exibido e fechado")
-                return True
-        return False
-
     try:
-        if clicar_ok():
-            return True
-        for frame in driver.find_elements(By.TAG_NAME, "iframe"):
-            try:
-                if not frame.is_displayed():
-                    continue
-                driver.switch_to.frame(frame)
-                if clicar_ok():
-                    return True
-            except (NoSuchFrameException, StaleElementReferenceException):
-                continue
-            finally:
-                driver.switch_to.default_content()
-        return False
-    except (ElementNotInteractableException, ElementClickInterceptedException,
-            StaleElementReferenceException):
+        wrapper = driver.find_elements(By.ID, "RadWindowWrapper_PesqOpniaoRadWindow")
+        if not wrapper or not wrapper[0].is_displayed():
+            return False
+        frames = wrapper[0].find_elements(By.NAME, "PesqOpniaoRadWindow")
+        if not frames:
+            return False
+        driver.switch_to.frame(frames[0])
+        button = EC.element_to_be_clickable((By.ID, "FecharBtn"))(driver)
+        if not button:
+            return False
+        button.click()
+        logger.info("Aviso de direitos autorais exibido e fechado")
+        return True
+    except (NoSuchFrameException, StaleElementReferenceException,
+            ElementNotInteractableException, ElementClickInterceptedException,
+            NoSuchElementException):
         return False
     finally:
         driver.switch_to.default_content()
