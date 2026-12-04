@@ -76,7 +76,6 @@ def ocr_captcha(img_data: bytes) -> str:
                 return cleaned
 
         return ""
-
     except RuntimeError as e:
         if "init" in str(e).lower():
             raise OCRIndisponivel(f"{e} (tessdata em {TESSDATA_DIR}; instale tesseract-ocr-eng)") from e
@@ -87,15 +86,42 @@ def ocr_captcha(img_data: bytes) -> str:
         return ""
 
 
+def _renovar_captcha(driver) -> bool:
+    """Clica em Refresh (RadCaptcha1_CaptchaLinkButton) para pedir uma nova imagem."""
+    try:
+        driver.switch_to.default_content()
+        iframe = driver.find_element(By.NAME, "CaptchaWnd")
+        driver.switch_to.frame(iframe)
+        refresh = driver.find_element(By.ID, "RadCaptcha1_CaptchaLinkButton")
+        driver.execute_script("arguments[0].click();", refresh)
+        time.sleep(1.5)
+        return True
+    except Exception as e:
+        logger.warning("Não foi possível renovar o CAPTCHA: %s", e)
+        return False
+    finally:
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+
+
 def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
-                     on_success=None) -> bool:
+                     on_success=None, max_rodadas=3) -> bool:
     """Detecta e tenta resolver o CAPTCHA via OCR automaticamente.
+
+    O modo automático funciona em rondas: após `max_tentativas` tentativas
+    sem sucesso, clica em Refresh e começa uma nova ronda de `max_tentativas`.
 
     Args:
         driver: Selenium WebDriver
-        max_tentativas: tentativas de OCR automático antes de fallback manual
+        max_tentativas: tentativas de OCR por ronda; ao esgotá-las, clica em Refresh
         timeout_manual: segundos para esperar resolução manual se auto falhar
+            (em headless, também é o tempo máximo das rondas automáticas)
         on_success: callback opcional executado após resolver (ex: refresh headers)
+        max_rodadas: rondas automáticas (cada uma de max_tentativas) antes do
+            fallback manual. Em headless é ignorado: repete rondas até esgotar
+            timeout_manual.
 
     Returns:
         True se resolvido (auto ou manual), False se timeout
@@ -104,9 +130,9 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
         return True
 
     headless = _driver_is_headless(driver)
-    auto_retry_deadline = time.time() + timeout_manual if headless and timeout_manual > 0 else None
+    deadline_headless = time.time() + timeout_manual
     tentativa = 0
-    extended_mode_logged = False
+    rodada = 1
 
     while True:
         if not captcha_visivel(driver):
@@ -115,23 +141,28 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
                 on_success()
             return True
 
-        tentativa += 1
-        if tentativa > max_tentativas:
-            if not headless:
+        # Ronda esgotada: decidir se há outra ronda ou se termina o modo automático
+        if tentativa >= max_tentativas:
+            if headless:
+                if time.time() >= deadline_headless:
+                    break
+            elif rodada >= max_rodadas:
                 break
-            if auto_retry_deadline and time.time() >= auto_retry_deadline:
-                break
-            if not extended_mode_logged:
-                logger.warning(
-                    "Auto-solve inicial falhou em headless; continuando tentativas automáticas por até %ss...",
-                    timeout_manual,
-                )
-                extended_mode_logged = True
 
-        if tentativa <= max_tentativas:
-            logger.info("CAPTCHA detectado, tentativa %s/%s...", tentativa, max_tentativas)
-        else:
-            logger.info("CAPTCHA detectado, tentativa extra headless #%s...", tentativa - max_tentativas)
+            logger.info(
+                "%s tentativas sem sucesso (ronda %s); clicando em Refresh e tentando de novo...",
+                max_tentativas, rodada,
+            )
+            _renovar_captcha(driver)
+            rodada += 1
+            tentativa = 0
+            continue
+
+        tentativa += 1
+        logger.info(
+            "CAPTCHA detectado, ronda %s, tentativa %s/%s...",
+            rodada, tentativa, max_tentativas,
+        )
 
         try:
             iframe = driver.find_element(By.NAME, "CaptchaWnd")
@@ -155,6 +186,7 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
                 driver.switch_to.default_content()
                 logger.error("OCR do CAPTCHA indisponível: %s", e)
                 return False
+
             if not texto_captcha:
                 logger.warning("OCR falhou no CAPTCHA, refreshing...")
                 try:
@@ -174,11 +206,9 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
                 texto_captcha
             )
             time.sleep(0.3)
-
             driver.execute_script(
                 "document.getElementById('EnviarBtn_input').click();"
             )
-
             driver.switch_to.default_content()
             time.sleep(2)
 
@@ -202,15 +232,17 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
         return False
 
     logger.warning(
-        "Auto-solve falhou após %s tentativas. Se necessário, clique em Refresh "
+        "Auto-solve falhou após %s rondas de %s tentativas. Se necessário, clique em Refresh "
         "(RadCaptcha1_CaptchaLinkButton) no navegador para renovar o código "
         "e resolva o CAPTCHA manualmente. A captura continuará após a validação.",
-        max_tentativas,
+        max_rodadas, max_tentativas,
     )
+
     # Conta somente cliques reais do usuário durante a etapa manual.
     # O contador fica na janela principal para sobreviver ao postback do iframe.
     driver.switch_to.default_content()
     driver.execute_script("window.__hdbManualCaptcha = {count: 0, last: 0};")
+
     deadline = time.monotonic() + timeout_manual
     while time.monotonic() < deadline:
         if not captcha_visivel(driver):
@@ -244,6 +276,7 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
                 return {count: state.count, elapsed: Date.now() - state.last,
                         ready: document.readyState === 'complete'};
             """)
+
             # Aguarda a resposta do último envio antes de renovar o desafio.
             if state["count"] >= 5 and state["elapsed"] >= 2500 and state["ready"]:
                 refresh = driver.find_element(By.ID, "RadCaptcha1_CaptchaLinkButton")
@@ -256,6 +289,7 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
             logger.debug("Aguardando atualização do CAPTCHA manual: %s", exc)
         finally:
             driver.switch_to.default_content()
+
         time.sleep(0.25)
 
     logger.error("Timeout esperando CAPTCHA")
