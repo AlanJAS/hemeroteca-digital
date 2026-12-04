@@ -102,7 +102,7 @@ class JornalScraper:
 
         from selenium.common.exceptions import (
             ElementNotInteractableException, ElementClickInterceptedException,
-            StaleElementReferenceException,
+            StaleElementReferenceException, TimeoutException,
         )
         from selenium.webdriver.support import expected_conditions as EC
 
@@ -129,6 +129,8 @@ class JornalScraper:
         time.sleep(CLICK_PAUSE)
         self._aguardar_carregamento()
 
+        diagnostico = {}
+
         def original(driver):
             manual()
             image = driver.execute_script("""
@@ -137,18 +139,31 @@ class JornalScraper:
                     [i.src, i.naturalWidth, i.naturalHeight] : null;
             """)
             if not image:
+                diagnostico.update(estado='imagem ausente ou incompleta')
                 return False
             src, w, h = image
+            diagnostico.update(src=src, dimensoes=(w, h), estado='imagem carregada')
             name = urlsplit(src).path.rsplit("/", 1)[-1]
             m = re.fullmatch(r"I(\d+)-.*-(\d+)-(\d+)-(\d+)-(\d+)\.jpg", name, re.I)
             if not m:
+                diagnostico.update(estado='nome JPEG fora do padrão')
                 return False
             page, ch, cw, oh, ow = map(int, m.groups())
+            diagnostico.update(pagina=page, pagina_esperada=global_page,
+                               dimensoes_cache=(cw, ch), dimensoes_original=(ow, oh),
+                               estado='validando página e dimensões')
             if page == global_page and (w, h) == (cw, ch) == (ow, oh):
                 return src, (w, h)
             return False
 
-        src, dimensions = WebDriverWait(self.driver, 60).until(original)
+        try:
+            src, dimensions = WebDriverWait(self.driver, 60).until(original)
+        except TimeoutException as exc:
+            logger.error("Timeout original: bib=%s página=%s diagnóstico=%r",
+                         self.bib, global_page, diagnostico)
+            raise TimeoutException(
+                f"Imagem original não confirmada: {diagnostico}"
+            ) from exc
         if self._original_sizes.get(str(global_page)) == list(dimensions):
             return
         self._refresh_http_headers()
