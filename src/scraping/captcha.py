@@ -207,13 +207,56 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
         "e resolva o CAPTCHA manualmente. A captura continuará após a validação.",
         max_tentativas,
     )
-    for _ in range(timeout_manual):
-        time.sleep(1)
+    # Conta somente cliques reais do usuário durante a etapa manual.
+    # O contador fica na janela principal para sobreviver ao postback do iframe.
+    driver.switch_to.default_content()
+    driver.execute_script("window.__hdbManualCaptcha = {count: 0, last: 0};")
+    deadline = time.monotonic() + timeout_manual
+    while time.monotonic() < deadline:
         if not captcha_visivel(driver):
             logger.info("CAPTCHA resolvido manualmente!")
             if on_success:
                 on_success()
             return True
+
+        try:
+            iframe = driver.find_element(By.NAME, "CaptchaWnd")
+            driver.switch_to.frame(iframe)
+            state = driver.execute_script("""
+                const state = window.parent.__hdbManualCaptcha;
+                if (!document.__hdbManualCaptchaListener) {
+                    document.addEventListener('click', function (event) {
+                        if (!event.isTrusted) return;
+                        const target = event.target.closest(
+                            '#EnviarBtn_input, #RadCaptcha1_CaptchaLinkButton'
+                        );
+                        if (!target) return;
+                        const s = window.parent.__hdbManualCaptcha;
+                        if (target.id === 'RadCaptcha1_CaptchaLinkButton') {
+                            s.count = 0;
+                        } else {
+                            s.count++;
+                            s.last = Date.now();
+                        }
+                    }, true);
+                    document.__hdbManualCaptchaListener = true;
+                }
+                return {count: state.count, elapsed: Date.now() - state.last,
+                        ready: document.readyState === 'complete'};
+            """)
+            # Aguarda a resposta do último envio antes de renovar o desafio.
+            if state["count"] >= 5 and state["elapsed"] >= 2500 and state["ready"]:
+                refresh = driver.find_element(By.ID, "RadCaptcha1_CaptchaLinkButton")
+                if refresh.is_displayed() and refresh.is_enabled():
+                    refresh.click()
+                    logger.info("Cinco envios manuais sem validação; CAPTCHA renovado. Digite o novo código.")
+                    driver.switch_to.default_content()
+                    driver.execute_script("window.__hdbManualCaptcha = {count: 0, last: 0};")
+        except Exception as exc:
+            logger.debug("Aguardando atualização do CAPTCHA manual: %s", exc)
+        finally:
+            driver.switch_to.default_content()
+        time.sleep(0.25)
 
     logger.error("Timeout esperando CAPTCHA")
     return False
