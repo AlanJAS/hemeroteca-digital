@@ -107,7 +107,7 @@ def _renovar_captcha(driver) -> bool:
 
 
 def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
-                     on_success=None, max_rodadas=3) -> bool:
+                     on_success=None, max_rodadas=None) -> bool:
     """Detecta e tenta resolver o CAPTCHA via OCR automaticamente.
 
     O modo automático funciona em rondas: após `max_tentativas` tentativas
@@ -116,12 +116,12 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
     Args:
         driver: Selenium WebDriver
         max_tentativas: tentativas de OCR por ronda; ao esgotá-las, clica em Refresh
-        timeout_manual: segundos para esperar resolução manual se auto falhar
-            (em headless, também é o tempo máximo das rondas automáticas)
+        timeout_manual: segundos para esperar resolução manual (só se max_rodadas
+            for definido e as rondas automáticas se esgotarem)
         on_success: callback opcional executado após resolver (ex: refresh headers)
-        max_rodadas: rondas automáticas (cada uma de max_tentativas) antes do
-            fallback manual. Em headless é ignorado: repete rondas até esgotar
-            timeout_manual.
+        max_rodadas: None (padrão) = repete rondas automáticas indefinidamente até
+            resolver. Se for um inteiro, faz no máximo essas rondas e depois cai
+            no fallback manual (ou retorna False em headless).
 
     Returns:
         True se resolvido (auto ou manual), False se timeout
@@ -130,7 +130,6 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
         return True
 
     headless = _driver_is_headless(driver)
-    deadline_headless = time.time() + timeout_manual
     tentativa = 0
     rodada = 1
 
@@ -141,12 +140,9 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
                 on_success()
             return True
 
-        # Ronda esgotada: decidir se há outra ronda ou se termina o modo automático
+        # Ronda esgotada: Refresh e nova ronda (sem limite se max_rodadas é None)
         if tentativa >= max_tentativas:
-            if headless:
-                if time.time() >= deadline_headless:
-                    break
-            elif rodada >= max_rodadas:
+            if max_rodadas is not None and rodada >= max_rodadas:
                 break
 
             logger.info(
@@ -228,7 +224,7 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
                 pass
 
     if headless:
-        logger.error("Timeout esperando CAPTCHA em modo headless")
+        logger.error("CAPTCHA não resolvido após %s rondas em modo headless", max_rodadas)
         return False
 
     logger.warning(
