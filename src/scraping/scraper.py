@@ -49,9 +49,11 @@ def _sem_implicit_wait(driver):
     Não aninhar: ao sair, restaura IMPLICIT_WAIT.
     """
     driver.implicitly_wait(0)
+    driver._hdb_implicit_zero = True
     try:
         yield
     finally:
+        driver._hdb_implicit_zero = False
         driver.implicitly_wait(IMPLICIT_WAIT)
 
 
@@ -173,12 +175,7 @@ class JornalScraper:
         from selenium.webdriver.support.ui import WebDriverWait
 
         def manual():
-            if self._captcha_visivel():
-                if getattr(self.driver, "_codex_headless", False):
-                    raise RuntimeError("CAPTCHA: execute com --no-headless")
-                logger.warning("Resolva o CAPTCHA manualmente no navegador")
-                while self._captcha_visivel():
-                    time.sleep(1)
+            self._tratar_captcha()
 
         from selenium.common.exceptions import (
             ElementNotInteractableException, ElementClickInterceptedException,
@@ -355,12 +352,7 @@ class JornalScraper:
         self._aguardar_carregamento()
 
         def confirm(driver):
-            if self._captcha_visivel():
-                if getattr(driver, "_codex_headless", False):
-                    raise RuntimeError("CAPTCHA: execute com --no-headless")
-                logger.warning("Resolva o CAPTCHA manualmente no navegador")
-                while self._captcha_visivel():
-                    time.sleep(1)
+            self._tratar_captcha()
             state = self._get_state_js() or {}
             name = urlsplit(state.get("imgSrc") or "").path.rsplit("/", 1)[-1]
             match = re.match(r"I(\d+)-", name, re.I)
@@ -439,12 +431,7 @@ class JornalScraper:
 
                 # Confirma a identidade antes de usar o número global.
                 def confirm_page(driver):
-                    if self._captcha_visivel():
-                        if getattr(driver, "_codex_headless", False):
-                            raise RuntimeError("CAPTCHA: execute com --no-headless")
-                        logger.warning("Resolva o CAPTCHA manualmente no navegador")
-                        while self._captcha_visivel():
-                            time.sleep(1)
+                    self._tratar_captcha()
                     current = self._get_state_js() or {}
                     name = urlsplit(current.get("imgSrc") or "").path.rsplit("/", 1)[-1]
                     match = re.match(r"I(\d+)-", name, re.I)
@@ -552,6 +539,24 @@ class JornalScraper:
 
     def _captcha_visivel(self) -> bool:
         return captcha_visivel(self.driver)
+
+    def _tratar_captcha(self):
+        """Se aparecer CAPTCHA no meio da captura, resolve automaticamente
+        (5 tentativas + Refresh, em rondas ilimitadas) em vez de esperar input manual."""
+        if not self._captcha_visivel():
+            return
+        logger.warning("CAPTCHA detectado durante a captura; resolvendo automaticamente...")
+        # O resolvedor usa find_element logo após trocar de frame: precisa do implicit wait.
+        em_zero = getattr(self.driver, "_hdb_implicit_zero", False)
+        if em_zero:
+            self.driver.implicitly_wait(IMPLICIT_WAIT)
+        try:
+            resolvido = self._resolver_captcha()
+        finally:
+            if em_zero:
+                self.driver.implicitly_wait(0)
+        if not resolvido:
+            raise RuntimeError("Não foi possível resolver o CAPTCHA (OCR indisponível)")
 
     def _resolver_captcha(self, max_tentativas=5, timeout_manual=300):
         """Detecta e tenta resolver o CAPTCHA. Refresh headers HTTP após sucesso."""
