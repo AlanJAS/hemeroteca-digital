@@ -201,7 +201,12 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
         logger.error("Timeout esperando CAPTCHA em modo headless")
         return False
 
-    logger.warning("Auto-solve falhou. Resolva o CAPTCHA manualmente...")
+    logger.warning(
+        "Auto-solve falhou após %s tentativas. Se necessário, clique em Refresh "
+        "(RadCaptcha1_CaptchaLinkButton) no navegador para renovar o código "
+        "e resolva o CAPTCHA manualmente. A captura continuará após a validação.",
+        max_tentativas,
+    )
     for _ in range(timeout_manual):
         time.sleep(1)
         if not captcha_visivel(driver):
