@@ -443,8 +443,45 @@ class JornalScraper:
                         return current
                     return False
 
-                with _sem_implicit_wait(self.driver):
-                    state = WebDriverWait(self.driver, 30).until(confirm_page)
+                from selenium.common.exceptions import TimeoutException
+
+                for tentativa in range(1, 4):
+                    try:
+                        with _sem_implicit_wait(self.driver):
+                            state = WebDriverWait(self.driver, 30).until(confirm_page)
+                        break
+                    except TimeoutException as exc:
+                        with _sem_implicit_wait(self.driver):
+                            atual = self._get_state_js() or {}
+                            captcha = self._captcha_visivel()
+                            aviso = any(a.is_displayed() for a in self.driver.find_elements(
+                                By.ID, "RadWindowWrapper_PesqOpniaoRadWindow"))
+                            nome_img = urlsplit(atual.get("imgSrc") or "").path.rsplit("/", 1)[-1]
+                            match = re.match(r"I(\d+)-", nome_img, re.I)
+                            recebida = int(match.group(1)) if match else None
+                            logger.warning(
+                                "Timeout navegação: bib=%s esperada=%s recebida=%s "
+                                "pagFis=%s pasta=%s CAPTCHA=%s aviso=%s tentativa=%s/3",
+                                self.bib, global_page, recebida, atual.get("pagFis"),
+                                atual.get("pasta"), captcha, aviso, tentativa,
+                            )
+                            if tentativa == 3 or captcha or aviso:
+                                raise TimeoutException(
+                                    f"Página {global_page} não confirmada; "
+                                    f"recebida={recebida}, estado={atual}, "
+                                    f"CAPTCHA={captcha}, aviso={aviso}"
+                                ) from exc
+                            # Só repete o avanço normal se ainda estiver na página anterior.
+                            # Nunca avança às cegas quando o estado do visor é ambíguo.
+                            if (global_page > 1 and recebida == global_page - 1
+                                    and str(atual.get("pagFis")) == str(global_page - 1)):
+                                for botao in self.driver.find_elements(By.ID, "PagPosBtn"):
+                                    if botao.is_displayed() and botao.is_enabled():
+                                        botao.click()
+                                        logger.info("Repetindo avanço para página %s", global_page)
+                                        break
+                        # Fora do bloco de implicit wait; preserva a configuração original.
+                        self._aguardar_carregamento()
                 if page_str in self.pages_done:
                     self._proxima_pagina()
                     global_page += 1
