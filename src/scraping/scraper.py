@@ -104,50 +104,6 @@ class JornalScraper:
             ElementNotInteractableException, ElementClickInterceptedException,
             StaleElementReferenceException, TimeoutException,
         )
-        zoom_diagnostico = {}
-
-        def clicar_zoom(driver):
-            manual()
-            zoom_diagnostico["aviso_fechado"] = self._fechar_dialog_copyright()
-            avisos = driver.find_elements(
-                By.ID, "RadWindowWrapper_PesqOpniaoRadWindow"
-            )
-            zoom_diagnostico["aviso_visivel"] = any(
-                aviso.is_displayed() for aviso in avisos
-            )
-            botoes = driver.find_elements(By.ID, "Zoom100Btn")
-            zoom_diagnostico["zoom"] = [
-                {"visivel": b.is_displayed(), "habilitado": b.is_enabled(),
-                 "html": b.get_attribute("outerHTML")}
-                for b in botoes
-            ]
-            if zoom_diagnostico["aviso_visivel"]:
-                return False
-            for button in botoes:
-                if button.is_displayed() and button.is_enabled():
-                    try:
-                        button.click()
-                        return True
-                    except (ElementNotInteractableException,
-                            ElementClickInterceptedException,
-                            StaleElementReferenceException) as exc:
-                        zoom_diagnostico["erro_click"] = str(exc)
-            return False
-
-        try:
-            WebDriverWait(
-                self.driver, 15,
-                ignored_exceptions=(StaleElementReferenceException,),
-            ).until(clicar_zoom)
-        except TimeoutException as exc:
-            logger.error("Timeout zoom: bib=%s página=%s diagnóstico=%r",
-                         self.bib, global_page, zoom_diagnostico)
-            raise TimeoutException(
-                f"Zoom100Btn indisponível: {zoom_diagnostico}"
-            ) from exc
-        time.sleep(CLICK_PAUSE)
-        self._aguardar_carregamento()
-
         diagnostico = {}
 
         def original(driver):
@@ -174,6 +130,77 @@ class JornalScraper:
             if page == global_page and (w, h) == (cw, ch) == (ow, oh):
                 return src, (w, h)
             return False
+
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.common.exceptions import MoveTargetOutOfBoundsException
+
+        zoom_diagnostico = {}
+
+        def clicar_zoom(driver):
+            manual()
+            zoom_diagnostico["aviso_fechado"] = self._fechar_dialog_copyright()
+            avisos = driver.find_elements(
+                By.ID, "RadWindowWrapper_PesqOpniaoRadWindow"
+            )
+            zoom_diagnostico["aviso_visivel"] = any(
+                aviso.is_displayed() for aviso in avisos
+            )
+            if zoom_diagnostico["aviso_visivel"]:
+                return False
+            # A página pode já estar no tamanho original após a navegação.
+            if original(driver):
+                return True
+            botoes = driver.find_elements(By.ID, "Zoom100Btn")
+            if not any(b.is_displayed() for b in botoes):
+                imagens = driver.find_elements(By.ID, "DocumentoImg")
+                if imagens and imagens[0].is_displayed():
+                    try:
+                        ActionChains(driver).move_to_element(imagens[0]).perform()
+                    except MoveTargetOutOfBoundsException as exc:
+                        zoom_diagnostico["erro_hover"] = str(exc)
+                botoes = driver.find_elements(By.ID, "Zoom100Btn")
+            zoom_diagnostico["zoom"] = [
+                {"visivel": b.is_displayed(), "habilitado": b.is_enabled(),
+                 "html": b.get_attribute("outerHTML")}
+                for b in botoes
+            ]
+            zoom_diagnostico["imagem"] = dict(diagnostico)
+            for button in botoes:
+                if button.is_displayed() and button.is_enabled():
+                    try:
+                        button.click()
+                        return True
+                    except (ElementNotInteractableException,
+                            ElementClickInterceptedException,
+                            StaleElementReferenceException) as exc:
+                        zoom_diagnostico["erro_click"] = str(exc)
+            return False
+
+        try:
+            WebDriverWait(
+                self.driver, 15,
+                ignored_exceptions=(StaleElementReferenceException,),
+            ).until(clicar_zoom)
+        except TimeoutException as exc:
+            zoom_diagnostico["css"] = self.driver.execute_script("""
+                const result = [];
+                let e = document.getElementById('Zoom100Btn');
+                while (e && result.length < 12) {
+                    const s = getComputedStyle(e);
+                    result.push({tag: e.tagName, id: e.id, classe: e.className,
+                                 display: s.display, visibility: s.visibility,
+                                 opacity: s.opacity});
+                    e = e.parentElement;
+                }
+                return result;
+            """)
+            logger.error("Timeout zoom: bib=%s página=%s diagnóstico=%r",
+                         self.bib, global_page, zoom_diagnostico)
+            raise TimeoutException(
+                f"Zoom100Btn indisponível: {zoom_diagnostico}"
+            ) from exc
+        time.sleep(CLICK_PAUSE)
+        self._aguardar_carregamento()
 
         try:
             src, dimensions = WebDriverWait(self.driver, 60).until(original)
