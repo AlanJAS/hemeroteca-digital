@@ -105,9 +105,14 @@ class JornalScraper:
             StaleElementReferenceException, TimeoutException,
         )
         diagnostico = {}
+        melhor = None
 
         def original(driver):
+            nonlocal melhor
             manual()
+            if any(a.is_displayed() for a in driver.find_elements(
+                    By.ID, "RadWindowWrapper_PesqOpniaoRadWindow")):
+                return False
             image = driver.execute_script("""
                 const i = document.getElementById('DocumentoImg');
                 return i && i.complete && i.naturalWidth ?
@@ -127,8 +132,14 @@ class JornalScraper:
             diagnostico.update(pagina=page, pagina_esperada=global_page,
                                dimensoes_cache=(cw, ch), dimensoes_original=(ow, oh),
                                estado='validando página e dimensões')
-            if page == global_page and (w, h) == (cw, ch) == (ow, oh):
-                return src, (w, h)
+            if (page != global_page or (w, h) != (cw, ch)
+                    or not (0 < w <= ow and 0 < h <= oh)):
+                return False
+            candidato = (src, (w, h), (ow, oh))
+            if melhor is None or w * h > melhor[1][0] * melhor[1][1]:
+                melhor = candidato
+            if (w, h) == (ow, oh):
+                return candidato
             return False
 
         from selenium.webdriver.common.action_chains import ActionChains
@@ -194,24 +205,38 @@ class JornalScraper:
                 }
                 return result;
             """)
-            logger.error("Timeout zoom: bib=%s página=%s diagnóstico=%r",
+            logger.warning("Timeout zoom: bib=%s página=%s diagnóstico=%r",
                          self.bib, global_page, zoom_diagnostico)
-            raise TimeoutException(
-                f"Zoom100Btn indisponível: {zoom_diagnostico}"
-            ) from exc
+            if melhor is None:
+                raise TimeoutException(
+                    f"Zoom100Btn indisponível: {zoom_diagnostico}"
+                ) from exc
+            logger.warning("Zoom indisponível; usando resolução disponível")
         time.sleep(CLICK_PAUSE)
         self._aguardar_carregamento()
 
         try:
-            src, dimensions = WebDriverWait(self.driver, 60).until(original)
+            src, dimensions, original_dimensions = WebDriverWait(self.driver, 10).until(original)
         except TimeoutException as exc:
-            logger.error("Timeout original: bib=%s página=%s diagnóstico=%r",
+            logger.warning("Timeout original: bib=%s página=%s diagnóstico=%r",
                          self.bib, global_page, diagnostico)
-            raise TimeoutException(
-                f"Imagem original não confirmada: {diagnostico}"
-            ) from exc
+            original(self.driver)
+            if melhor is None or any(a.is_displayed() for a in self.driver.find_elements(
+                    By.ID, "RadWindowWrapper_PesqOpniaoRadWindow")):
+                raise TimeoutException(
+                    f"Imagem válida não confirmada: {diagnostico}"
+                ) from exc
+            src, dimensions, original_dimensions = melhor
+            logger.warning("Resolução disponível: %s página %s: %sx%s (original %sx%s)",
+                           self.bib, global_page, *dimensions, *original_dimensions)
+        qualidade = {
+            "largura": dimensions[0], "altura": dimensions[1],
+            "largura_original": original_dimensions[0],
+            "altura_original": original_dimensions[1],
+            "resolucao_original": dimensions == original_dimensions,
+        }
         if self._original_sizes.get(str(global_page)) == list(dimensions):
-            return
+            return qualidade
         self._refresh_http_headers()
         temp = path.with_suffix(".jpg.part")
         temp.unlink(missing_ok=True)
@@ -228,7 +253,8 @@ class JornalScraper:
                 img.load()
             temp.replace(path)
             self._original_sizes[str(global_page)] = list(dimensions)
-            logger.info("Original: %s (%sx%s)", path.name, *dimensions)
+            logger.info("Imagem: %s (%sx%s)", path.name, *dimensions)
+            return qualidade
         finally:
             temp.unlink(missing_ok=True)
 
@@ -390,7 +416,7 @@ class JornalScraper:
 
                 # Captura síncrona, em tamanho original, antes de registrar progresso.
                 img_file = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
-                self._capturar_original(img_file, global_page)
+                metadata.update(self._capturar_original(img_file, global_page))
                 metadata["imagem"] = str(img_file)
 
                 resultados.append(metadata)
