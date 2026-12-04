@@ -100,8 +100,32 @@ class JornalScraper:
                 while self._captcha_visivel():
                     time.sleep(1)
 
-        manual()
-        self.driver.find_element(By.ID, "Zoom100Btn").click()
+        from selenium.common.exceptions import (
+            ElementNotInteractableException, ElementClickInterceptedException,
+            StaleElementReferenceException,
+        )
+        from selenium.webdriver.support import expected_conditions as EC
+
+        def clicar_zoom(driver):
+            manual()
+            self._fechar_dialog_copyright()
+            avisos = driver.find_elements(
+                By.ID, "RadWindowWrapper_PesqOpniaoRadWindow"
+            )
+            if any(aviso.is_displayed() for aviso in avisos):
+                return False
+            button = EC.element_to_be_clickable((By.ID, "Zoom100Btn"))(driver)
+            if not button:
+                return False
+            button.click()
+            return True
+
+        WebDriverWait(
+            self.driver, 15,
+            ignored_exceptions=(ElementNotInteractableException,
+                                ElementClickInterceptedException,
+                                StaleElementReferenceException),
+        ).until(clicar_zoom)
         time.sleep(CLICK_PAUSE)
         self._aguardar_carregamento()
 
@@ -362,7 +386,7 @@ class JornalScraper:
         )
 
     def _fechar_dialog_copyright(self):
-        _fechar_dialog_copyright_impl(self.driver)
+        return _fechar_dialog_copyright_impl(self.driver)
 
     def _get_total_paginas(self) -> int:
         return _get_total_paginas_impl(self.driver)
