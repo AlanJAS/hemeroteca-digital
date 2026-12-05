@@ -82,6 +82,8 @@ def create_driver(headless: bool = True) -> uc.Chrome:
     options.add_argument("--disable-default-apps")
     options.add_argument("--disable-translate")
 
+    options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+
     binary = uc.find_chrome_executable()
     if not binary:
         raise RuntimeError("Chrome não encontrado para captura hi-res")

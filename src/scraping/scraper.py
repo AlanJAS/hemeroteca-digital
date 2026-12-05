@@ -1,5 +1,6 @@
 """Módulo principal de scraping: navega páginas dos jornais e baixa imagens."""
 
+import base64
 import json
 import logging
 import os
@@ -107,24 +108,60 @@ class JornalScraper:
                 continue
         return pages
 
-    def _baixar_e_validar(self, src, path, dimensions, cookie_str, user_agent, referer):
+    def _imagem_cdp(self, src):
+        """Recupera somente uma resposta de imagem já recebida pelo Chrome."""
+        try:
+            for entry in reversed(self.driver.get_log("performance")):
+                event = json.loads(entry["message"])["message"]
+                if event.get("method") != "Network.responseReceived":
+                    continue
+                params = event["params"]
+                response = params["response"]
+                if (response.get("url") != src
+                        or response.get("status") != 200
+                        or not response.get("mimeType", "").startswith("image/")):
+                    continue
+                result = self.driver.execute_cdp_cmd(
+                    "Network.getResponseBody", {"requestId": params["requestId"]})
+                if result.get("base64Encoded"):
+                    return base64.b64decode(result["body"], validate=True)
+        except Exception as exc:
+            logger.debug("CDP indisponível: %s", exc)
+        return None
+
+    def _baixar_e_validar(self, src, path, dimensions, cookie_str, user_agent, referer,
+                          cdp_data=None):
         """Baixa e valida o JPEG. Roda em thread: não toca em estado compartilhado."""
         from PIL import Image
 
         t0 = time.perf_counter()
         temp = path.with_suffix(".jpg.part")
         temp.unlink(missing_ok=True)
-        try:
-            saved = _download_image_task(src, temp, cookie_str, user_agent, referer)
-            if not saved:
-                raise RuntimeError(f"Download falhou: {path}")
+        def validar():
             with Image.open(temp) as img:
                 if img.format != "JPEG" or img.size != tuple(dimensions):
                     raise RuntimeError(f"Imagem fora do tamanho original: {path}")
                 img.verify()
             with Image.open(temp) as img:
                 img.load()
+
+        try:
+            metodo = "HTTP"
+            if cdp_data is not None:
+                try:
+                    temp.write_bytes(cdp_data)
+                    validar()
+                    metodo = "CDP"
+                except Exception as exc:
+                    logger.warning("JPEG CDP inválido; usando HTTP: %s", exc)
+                    temp.unlink(missing_ok=True)
+            if metodo == "HTTP":
+                saved = _download_image_task(src, temp, cookie_str, user_agent, referer)
+                if not saved:
+                    raise RuntimeError(f"Download falhou: {path}")
+                validar()
             temp.replace(path)
+            logger.info("Método de download: %s", metodo)
             logger.info("Imagem: %s (%sx%s) download+validação %.1fs",
                         path.name, *dimensions, time.perf_counter() - t0)
         finally:
@@ -308,11 +345,11 @@ class JornalScraper:
         }
         if self._original_sizes.get(str(global_page)) == list(dimensions):
             return qualidade, dimensions, None
+        cdp_data = self._imagem_cdp(src)
         self._refresh_http_headers()
-        # Download em segundo plano: o navegador já pode seguir para a próxima página.
         tarefa = pool.submit(
             self._baixar_e_validar, src, path, dimensions,
-            self._cookie_str, self._user_agent, self._referer,
+            self._cookie_str, self._user_agent, self._referer, cdp_data,
         )
         return qualidade, dimensions, tarefa
 
