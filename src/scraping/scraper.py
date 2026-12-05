@@ -105,13 +105,7 @@ class JornalScraper:
                 pages.add(str(number))
             except Exception:
                 continue
-        # Mesmo sem o patch de retomada, não pule lacunas.
-        prefix = set()
-        number = 1
-        while str(number) in pages:
-            prefix.add(str(number))
-            number += 1
-        return prefix
+        return pages
 
     def _baixar_e_validar(self, src, path, dimensions, cookie_str, user_agent, referer):
         """Baixa e valida o JPEG. Roda em thread: não toca em estado compartilhado."""
@@ -374,193 +368,116 @@ class JornalScraper:
         return _get_state_js_impl(self.driver)
 
     def scrape_todas_paginas(self, max_pages: int = 0) -> list[dict]:
-        """Navega por TODAS as páginas de TODAS as edições do jornal."""
-        url = f"{HDB_DOCREADER_URL}?bib={self.bib}"
-        logger.info(f"Abrindo jornal: {self.nome} ({self.bib})")
-        self.driver.get(url)
-        time.sleep(3)
-
-        self._resolver_captcha()
-        self._fechar_dialog_copyright()
-
-        total_ed = self._get_total_paginas()
-        if total_ed == 0:
-            raise RuntimeError(f"Não foi possível determinar total de páginas para {self.bib}")
-
-        # Capturar headers HTTP uma vez
-        self._refresh_http_headers()
-
-        pasta_ini = self._get_pasta_atual()
-        logger.info(f"Jornal {self.nome}: edição '{pasta_ini}' {total_ed} pgs, "
-                     f"{len(self.pages_done)} já processadas")
-
-        resultados = []
-        global_page = 1
-        complete_file = self.cache_file.with_name(f"{self.bib}_original_complete.json")
-        if self.pages_done:
-            while str(global_page) in self.pages_done:
-                global_page += 1
-            if complete_file.exists():
-                try:
-                    if json.loads(complete_file.read_text(encoding="utf-8"))["last_page"] == global_page - 1:
-                        logger.info("Acervo já capturado: %s", self.bib)
-                        return []
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass
-            logger.info(f"Retomando da página global {global_page}...")
-            if global_page > 1:
-                # Confirme o último JPEG e verifique se o visor já chegou ao fim.
-                self._avancar_para_pagina_global(global_page - 1)
-                if self._fim_confirmado():
-                    self._marcar_fim(complete_file, global_page - 1)
-                    return []
-                self._avancar_para_pagina_global(global_page)
-
+        """Percorre o acervo, preservando lacunas para uma execução posterior."""
         import re
         from urllib.parse import urlsplit
         from selenium.webdriver.support.ui import WebDriverWait
 
-        pool = ThreadPoolExecutor(max_workers=MAX_DOWNLOADS_PARALELOS)
-        pendentes = []  # (global_page, dimensions, future)
-        try:
-            while True:
-                if max_pages and len(resultados) >= max_pages:
-                    break
+        self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
+        time.sleep(3)
+        self._resolver_captcha()
+        self._fechar_dialog_copyright()
+        self._refresh_http_headers()
 
-                page_str = str(global_page)
+        complete_file = self.cache_file.with_name(f"{self.bib}_original_complete.json")
+        global_page = 1
+        while str(global_page) in self.pages_done:
+            global_page += 1
+        if complete_file.exists():
+            try:
+                if json.loads(complete_file.read_text(encoding="utf-8"))["last_page"] == global_page - 1:
+                    return []
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
 
-                # Confirma a identidade antes de usar o número global.
-                def confirm_page(driver):
-                    self._tratar_captcha()
-                    current = self._get_state_js() or {}
-                    name = urlsplit(current.get("imgSrc") or "").path.rsplit("/", 1)[-1]
-                    match = re.match(r"I(\d+)-", name, re.I)
-                    loaded = driver.execute_script("""
-                        const i = document.getElementById('DocumentoImg');
-                        return !!(i && i.complete && i.naturalWidth);
-                    """)
-                    if loaded and match and int(match.group(1)) == global_page:
-                        return current
-                    return False
+        resultados = []
+        falhas = []
+        visitadas = 0
+        sem_confirmacao = 0
 
-                from selenium.common.exceptions import TimeoutException
+        def confirm_page(driver):
+            self._tratar_captcha()
+            self._fechar_dialog_copyright()
+            state = self._get_state_js() or {}
+            name = urlsplit(state.get("imgSrc") or "").path.rsplit("/", 1)[-1]
+            match = re.match(r"I(\d+)-", name, re.I)
+            loaded = driver.execute_script("""
+                const i = document.getElementById('DocumentoImg');
+                return !!(i && i.complete && i.naturalWidth);
+            """)
+            if (loaded and match and int(match.group(1)) == global_page
+                    and str(state.get("pagFis")) == str(global_page)):
+                return state
+            return False
 
-                for tentativa in range(1, 4):
+        # Aguarde o resultado de cada download antes de avançar: os retries
+        # precisam ocorrer enquanto o JPEG daquela página ainda está disponível.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            while not max_pages or visitadas < max_pages:
+                confirmado = False
+                fim = False
+                sucesso = False
+                for tentativa in range(4):
                     try:
                         with _sem_implicit_wait(self.driver):
-                            state = WebDriverWait(self.driver, 30).until(confirm_page)
+                            state = confirm_page(self.driver)
+                            if not state:
+                                self._avancar_para_pagina_global(global_page)
+                                state = WebDriverWait(self.driver, 30).until(confirm_page)
+                            confirmado = True
+                            fim = self._fim_confirmado()
+                            if str(global_page) not in self.pages_done:
+                                path = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
+                                qualidade, dimensions, tarefa = self._capturar_original(
+                                    path, global_page, pool)
+                                if tarefa is not None:
+                                    tarefa.result()
+                                self._original_sizes[str(global_page)] = list(dimensions)
+                                self.pages_done.add(str(global_page))
+                                self._save_cache()
+                                pasta = state["pasta"]
+                                parts = pasta.split("\\")
+                                resultados.append({
+                                    "bib": self.bib, "jornal": self.nome,
+                                    "pagina": global_page, "pagina_fisica": state["pagFis"],
+                                    "pasta": pasta, "ano": parts[0].strip(),
+                                    "edicao": parts[1].strip() if len(parts) > 1 else "",
+                                    "link": f"{HDB_BASE_URL}/docreader/{self.bib}/{state['pagAtual']}",
+                                    "imagem": str(path), **qualidade,
+                                })
+                        sucesso = True
                         break
-                    except TimeoutException as exc:
-                        with _sem_implicit_wait(self.driver):
-                            atual = self._get_state_js() or {}
-                            captcha = self._captcha_visivel()
-                            aviso = any(a.is_displayed() for a in self.driver.find_elements(
-                                By.ID, "RadWindowWrapper_PesqOpniaoRadWindow"))
-                            nome_img = urlsplit(atual.get("imgSrc") or "").path.rsplit("/", 1)[-1]
-                            match = re.match(r"I(\d+)-", nome_img, re.I)
-                            recebida = int(match.group(1)) if match else None
-                            logger.warning(
-                                "Timeout navegação: bib=%s esperada=%s recebida=%s "
-                                "pagFis=%s pasta=%s CAPTCHA=%s aviso=%s tentativa=%s/3",
-                                self.bib, global_page, recebida, atual.get("pagFis"),
-                                atual.get("pasta"), captcha, aviso, tentativa,
-                            )
-                            if tentativa == 3 or captcha or aviso:
-                                raise TimeoutException(
-                                    f"Página {global_page} não confirmada; "
-                                    f"recebida={recebida}, estado={atual}, "
-                                    f"CAPTCHA={captcha}, aviso={aviso}"
-                                ) from exc
-                            # Só repete o avanço normal se ainda estiver na página anterior.
-                            # Nunca avança às cegas quando o estado do visor é ambíguo.
-                            if (global_page > 1 and recebida == global_page - 1
-                                    and str(atual.get("pagFis")) == str(global_page - 1)):
-                                for botao in self.driver.find_elements(By.ID, "PagPosBtn"):
-                                    if botao.is_displayed() and botao.is_enabled():
-                                        botao.click()
-                                        logger.info("Repetindo avanço para página %s", global_page)
-                                        break
-                        # Fora do bloco de implicit wait; preserva a configuração original.
-                        self._aguardar_carregamento()
-                if page_str in self.pages_done:
-                    self._proxima_pagina()
-                    global_page += 1
-                    continue
-
-                pasta_antes = state["pasta"]
-                pag_antes = state["pagAtual"]
-
-                try:
-                    metadata = {
-                        "bib": self.bib,
-                        "jornal": self.nome,
-                        "pagina": global_page,
-                        "pagina_fisica": state["pagFis"],
-                        "pasta": pasta_antes,
-                        "link": f"{HDB_BASE_URL}/docreader/{self.bib}/{pag_antes}",
-                    }
-
-                    # Parsear ano/edição da pasta
-                    parts = pasta_antes.split("\\")
-                    if len(parts) >= 2:
-                        metadata["ano"] = parts[0].strip()
-                        metadata["edicao"] = parts[1].strip()
+                    except Exception as exc:
+                        logger.warning("Página %s: tentativa %s/4 falhou: %s",
+                                       global_page, tentativa + 1, exc)
+                        if tentativa < 3:
+                            time.sleep(2 ** tentativa)
+                visitadas += 1
+                if not sucesso:
+                    falhas.append(global_page)
+                    logger.error("Página %s pendente após 3 retries; seguindo", global_page)
+                if fim and confirmado:
+                    if all(str(n) in self.pages_done for n in range(1, global_page + 1)):
+                        self._marcar_fim(complete_file, global_page)
                     else:
-                        metadata["ano"] = pasta_antes
-                        metadata["edicao"] = ""
-
-                    # O navegador prepara a página em tamanho original; o download
-                    # do JPEG segue em segundo plano. A página só é registrada como
-                    # concluída (cache) depois que o download for validado.
-                    img_file = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
-                    t_prep = time.perf_counter()
-                    with _sem_implicit_wait(self.driver):
-                        qualidade, dimensions, tarefa = self._capturar_original(
-                            img_file, global_page, pool)
-                    logger.info("Página %s preparada em %.1fs (download em segundo plano)",
-                                global_page, time.perf_counter() - t_prep)
-                    metadata.update(qualidade)
-                    metadata["imagem"] = str(img_file)
-
-                    resultados.append(metadata)
-                    pendentes.append((global_page, dimensions, tarefa))
-
-                    if len(resultados) % 100 == 0:
-                        logger.info(f"  [{self.bib}] {len(resultados)} pgs "
-                                     f"(#{global_page}, {pasta_antes})")
-
-                except Exception as e:
-                    logger.error(f"Erro na página {global_page} ({pasta_antes}): {e}")
-                    raise
-
-                # Mantém no máximo MAX_DOWNLOADS_PARALELOS downloads em andamento.
-                self._coletar_downloads(pendentes, limite=MAX_DOWNLOADS_PARALELOS - 1)
-
-                if self._fim_confirmado():
-                    self._coletar_downloads(pendentes, limite=0)
-                    self._marcar_fim(complete_file, global_page)
-                    logger.info("Fim do acervo na página %s", global_page)
+                        complete_file.unlink(missing_ok=True)
+                    logger.info("Fim do acervo na página %s; falhas: %s", global_page, falhas)
                     break
-                if max_pages and len(resultados) >= max_pages:
+
+                # Não confunda uma navegação travada com o fim do acervo.
+                sem_confirmacao = 0 if confirmado else sem_confirmacao + 1
+                if sem_confirmacao >= 5:
+                    raise RuntimeError("Não foi possível confirmar o fim do acervo: "
+                                       "5 páginas consecutivas sem navegação confirmada")
+                if max_pages and visitadas >= max_pages:
                     break
-                self._proxima_pagina()
+                if confirmado:
+                    self._proxima_pagina()
                 global_page += 1
 
-                if global_page % 50 == 0:
-                    self._coletar_downloads(pendentes, limite=0)
-                    self._resolver_captcha()
-
-            self._coletar_downloads(pendentes, limite=0)
-        except BaseException:
-            self._descartar_downloads(pendentes)
-            raise
-        finally:
-            pool.shutdown(wait=True)
-
         self._save_cache()
-
-        logger.info(f"Jornal {self.nome}: {len(resultados)} novas páginas "
-                     f"(global: {global_page})")
+        logger.info("Jornal %s: %s novas páginas; pendentes: %s",
+                    self.nome, len(resultados), falhas)
         return resultados
 
     def _fim_confirmado(self):
