@@ -410,27 +410,37 @@ class JornalScraper:
         from urllib.parse import urlsplit
         from selenium.webdriver.support.ui import WebDriverWait
 
-        self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
-        time.sleep(3)
-        self._resolver_captcha()
-        self._fechar_dialog_copyright()
-        self._refresh_http_headers()
+        from src.scraping.acervos import catalogo_disponivel
+
+        total_global = next(
+            (int(a.get("paginas") or 0) for a in catalogo_disponivel()
+             if str(a["bib"]) == str(self.bib)),
+            0,
+        )
+        if total_global <= 0:
+            logger.warning("Acervo %s ignorado: total de páginas desconhecido", self.bib)
+            return []
 
         complete_file = self.cache_file.with_name(f"{self.bib}_original_complete.json")
         global_page = 1
         while str(global_page) in self.pages_done:
             global_page += 1
-        if complete_file.exists():
-            try:
-                if json.loads(complete_file.read_text(encoding="utf-8"))["last_page"] == global_page - 1:
-                    return []
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+        if global_page > total_global:
+            self._marcar_fim(complete_file, total_global)
+            logger.info("Acervo %s já capturado: %s páginas", self.bib, total_global)
+            return []
+        complete_file.unlink(missing_ok=True)
+
+        self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
+        time.sleep(3)
+        self._resolver_captcha()
+        self._fechar_dialog_copyright()
+        self._refresh_http_headers()
+        logger.info("Acervo %s: páginas %s a %s", self.bib, global_page, total_global)
 
         resultados = []
         falhas = []
         visitadas = 0
-        sem_confirmacao = 0
 
         def confirm_page(driver):
             self._tratar_captcha()
@@ -450,9 +460,8 @@ class JornalScraper:
         # Aguarde o resultado de cada download antes de avançar: os retries
         # precisam ocorrer enquanto o JPEG daquela página ainda está disponível.
         with ThreadPoolExecutor(max_workers=1) as pool:
-            while not max_pages or visitadas < max_pages:
+            while global_page <= total_global and (not max_pages or visitadas < max_pages):
                 confirmado = False
-                fim = False
                 sucesso = False
                 for tentativa in range(4):
                     try:
@@ -462,7 +471,6 @@ class JornalScraper:
                                 self._avancar_para_pagina_global(global_page)
                                 state = WebDriverWait(self.driver, 30).until(confirm_page)
                             confirmado = True
-                            fim = self._fim_confirmado()
                             if str(global_page) not in self.pages_done:
                                 path = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
                                 qualidade, dimensions, tarefa = self._capturar_original(
@@ -493,28 +501,17 @@ class JornalScraper:
                 if not sucesso:
                     falhas.append(global_page)
                     logger.error("Página %s pendente após 3 retries; seguindo", global_page)
-                if fim and confirmado:
-                    if all(str(n) in self.pages_done for n in range(1, global_page + 1)):
-                        self._marcar_fim(complete_file, global_page)
-                    else:
-                        complete_file.unlink(missing_ok=True)
-                    logger.info("Fim do acervo na página %s; falhas: %s", global_page, falhas)
-                    break
-
-                # Não confunda uma navegação travada com o fim do acervo.
-                sem_confirmacao = 0 if confirmado else sem_confirmacao + 1
-                if sem_confirmacao >= 5:
-                    raise RuntimeError("Não foi possível confirmar o fim do acervo: "
-                                       "5 páginas consecutivas sem navegação confirmada")
                 if max_pages and visitadas >= max_pages:
                     break
-                if confirmado:
+                if confirmado and global_page < total_global:
                     self._proxima_pagina()
                 global_page += 1
 
         self._save_cache()
-        logger.info("Jornal %s: %s novas páginas; pendentes: %s",
-                    self.nome, len(resultados), falhas)
+        if all(str(n) in self.pages_done for n in range(1, total_global + 1)):
+            self._marcar_fim(complete_file, total_global)
+        logger.info("Jornal %s: %s novas páginas; pendentes nesta execução: %s; total: %s",
+                    self.nome, len(resultados), falhas, total_global)
         return resultados
 
     def _fim_confirmado(self):
