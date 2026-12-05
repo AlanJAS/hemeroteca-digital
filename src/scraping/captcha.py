@@ -11,9 +11,12 @@ import io
 import logging
 import re
 import time
+import re
 
 import tesserocr
 from selenium.webdriver.common.by import By
+
+from PIL import Image, ImageFilter
 
 from src.config import TESSDATA_DIR
 
@@ -22,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 class OCRIndisponivel(RuntimeError):
     """Tesseract não inicializa (tessdata ausente ou incompatível): erro de instalação, não do CAPTCHA."""
+
+
+def validar_codigo(codigo: str) -> bool:
+    return re.fullmatch(r"[0-9]{3}", codigo.strip()) is not None
 
 
 def _driver_is_headless(driver) -> bool:
@@ -47,7 +54,6 @@ def ocr_captcha(img_data: bytes) -> str:
     e retorna o primeiro resultado com >= 3 caracteres.
     """
     try:
-        from PIL import Image, ImageFilter
 
         img = Image.open(io.BytesIO(img_data))
         gray = img.convert("L")
@@ -196,25 +202,28 @@ def resolver_captcha(driver, max_tentativas=5, timeout_manual=300,
 
             logger.info(f"OCR leu CAPTCHA: '{texto_captcha}'")
 
-            driver.execute_script(
-                "var el = document.getElementById('RadCaptcha1_CaptchaTextBox');"
-                "if (el) { el.value = arguments[0]; el.dispatchEvent(new Event('change')); }",
-                texto_captcha
-            )
-            time.sleep(0.3)
-            driver.execute_script(
-                "document.getElementById('EnviarBtn_input').click();"
-            )
-            driver.switch_to.default_content()
-            time.sleep(2)
+            if validar_codigo(texto_captcha):
+                driver.execute_script(
+                    "var el = document.getElementById('RadCaptcha1_CaptchaTextBox');"
+                    "if (el) { el.value = arguments[0]; el.dispatchEvent(new Event('change')); }",
+                    texto_captcha
+                )
+                time.sleep(0.3)
+                driver.execute_script(
+                    "document.getElementById('EnviarBtn_input').click();"
+                )
+                driver.switch_to.default_content()
+                time.sleep(2)
 
-            if not captcha_visivel(driver):
-                logger.info("CAPTCHA resolvido automaticamente!")
-                if on_success:
-                    on_success()
-                return True
+                if not captcha_visivel(driver):
+                    logger.info("CAPTCHA resolvido automaticamente!")
+                    if on_success:
+                        on_success()
+                    return True
 
-            logger.warning("CAPTCHA incorreto, tentando novamente...")
+                logger.warning("CAPTCHA incorreto, tentando novamente...")
+            else:
+                logger.warning("CAPTCHA incorreto no valido, tentando novamente...")
 
         except Exception as e:
             logger.warning(f"Erro ao resolver CAPTCHA: {e}")
