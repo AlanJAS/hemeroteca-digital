@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 import click
 
 from src.cli.context import console, logger
@@ -70,33 +68,15 @@ def register_scraping_commands(cli) -> None:
                     f"\n[cyan][{index}/{len(acervos)}][/cyan] "
                     f"Jornal: [bold]{acervo['nome']}[/bold] ({acervo['bib']})"
                 )
-                tentativa = 0
-                while True:
-                    try:
-                        resultados = scrape_jornal(driver, acervo["bib"], acervo["nome"], max_pages=max_pages)
-                        total_paginas += len(resultados)
-                        console.print(f"  -> {len(resultados)} páginas capturadas")
-                        break
-                    except Exception as exc:
-                        tentativa += 1
-                        pausa = min(300, 5 * 2 ** min(tentativa - 1, 6))
-                        logger.error("Erro no acervo %s (tentativa %s): %s",
-                                     acervo["bib"], tentativa, exc, exc_info=True)
-                        console.print(
-                            f"  [yellow]Acervo incompleto; retomando o mesmo acervo "
-                            f"em {pausa}s (Ctrl+C para interromper).[/yellow]"
-                        )
-                        if max_pages:
-                            # Em modo de teste, não reinicie o limite de páginas.
-                            raise click.ClickException(str(exc)) from exc
-                        time.sleep(pausa)
-                        # O scraper recarrega o cache validado e retoma a primeira lacuna.
-                        # Reiniciar o navegador também recupera sessões inválidas.
-                        try:
-                            driver.quit()
-                        except Exception:
-                            pass
-                        driver = create_driver(headless=headless)
+                try:
+                    resultados = scrape_jornal(driver, acervo["bib"], acervo["nome"], max_pages=max_pages)
+                    total_paginas += len(resultados)
+                    console.print(f"  -> {len(resultados)} páginas capturadas")
+                except Exception as exc:
+                    logger.error("Erro no acervo %s: %s", acervo["bib"], exc, exc_info=True)
+                    raise click.ClickException(
+                        f"Acervo {acervo['bib']}: captura interrompida sem confirmar o fim: {exc}"
+                    ) from exc
 
             console.print(f"\n[bold green]Total: {total_paginas} páginas capturadas[/bold green]")
         finally:
