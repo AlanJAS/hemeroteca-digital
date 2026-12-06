@@ -18,6 +18,9 @@ from src.config import (
     CACHE_DIR,
     CLICK_PAUSE,
     IMPLICIT_WAIT,
+    HUMAN_DELAY_MIN,
+    HUMAN_DELAY_MAX,
+    PAUSA_REINTENTO,
 )
 from src.scraping.driver import human_delay
 from src.scraping.captcha import captcha_visivel, resolver_captcha
@@ -513,6 +516,12 @@ class JornalScraper:
                         except Exception as e2:
                             logger.warning("diag falhou: %s", e2)
 
+                        if tentativa < 3:
+                            # esperar ANTES de recargar: si el servidor ya respondió 421,
+                            # volver a pedirle el visor enseguida solo empeora el bloqueo
+                            espera = PAUSA_REINTENTO * 2 ** tentativa
+                            logger.info("Esperando %.0fs antes de reintentar", espera)
+                            time.sleep(espera)
                         if tentativa >= 1 and tentativa < 3:
                             # visor possivelmente travado: recarregar e saltar de novo
                             try:
@@ -523,14 +532,14 @@ class JornalScraper:
                                 self._refresh_http_headers()
                             except Exception as e3:
                                 logger.warning("Recarga do visor falhou: %s", e3)
-                        if tentativa < 3:
-                            time.sleep(2 ** tentativa)
                 visitadas += 1
                 if not sucesso:
                     falhas.append(global_page)
                     logger.error("Página %s pendente após 3 retries; seguindo", global_page)
                 if max_pages and visitadas >= max_pages:
                     break
+                # pausa entre páginas: cada una son varios postbacks + imágenes al servidor
+                human_delay(HUMAN_DELAY_MIN, HUMAN_DELAY_MAX)
                 if confirmado and global_page < total_global:
                     self._proxima_pagina()
                 global_page += 1
