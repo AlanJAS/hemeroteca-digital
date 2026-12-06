@@ -461,6 +461,11 @@ class JornalScraper:
         # precisam ocorrer enquanto o JPEG daquela página ainda está disponível.
         with ThreadPoolExecutor(max_workers=1) as pool:
             while global_page <= total_global and (not max_pages or visitadas < max_pages):
+                if str(global_page) in self.pages_done:
+                    # ya descargada: avanzar sin tocar el navegador
+                    while global_page <= total_global and str(global_page) in self.pages_done:
+                        global_page += 1
+                    continue
                 confirmado = False
                 sucesso = False
                 for tentativa in range(4):
