@@ -493,8 +493,31 @@ class JornalScraper:
                         sucesso = True
                         break
                     except Exception as exc:
-                        logger.warning("Página %s: tentativa %s/4 falhou: %s",
-                                       global_page, tentativa + 1, exc)
+                        logger.warning("Página %s: tentativa %s/4 falhou: %s: %s",
+                                       global_page, tentativa + 1, type(exc).__name__, exc)
+                        try:
+                            d = self.driver
+                            shot = f"/tmp/falha_{self.bib}_{global_page}_{tentativa + 1}.png"
+                            d.save_screenshot(shot)
+                            logger.warning(
+                                "diag: url=%s titulo=%r estado=%r captcha=%s dialog=%s screenshot=%s",
+                                d.current_url, d.title, self._get_state_js(), captcha_visivel(d),
+                                [e.is_displayed() for e in
+                                 d.find_elements(By.ID, "RadWindowWrapper_PesqOpniaoRadWindow")],
+                                shot)
+                        except Exception as e2:
+                            logger.warning("diag falhou: %s", e2)
+
+                        if tentativa >= 1 and tentativa < 3:
+                            # visor possivelmente travado: recarregar e saltar de novo
+                            try:
+                                self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
+                                time.sleep(3)
+                                self._resolver_captcha()
+                                self._fechar_dialog_copyright()
+                                self._refresh_http_headers()
+                            except Exception as e3:
+                                logger.warning("Recarga do visor falhou: %s", e3)
                         if tentativa < 3:
                             time.sleep(2 ** tentativa)
                 visitadas += 1
