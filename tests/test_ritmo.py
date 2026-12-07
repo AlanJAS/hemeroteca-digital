@@ -1,5 +1,6 @@
 import pytest
 
+from src import config
 from src.scraping import ritmo as R
 
 
@@ -81,8 +82,15 @@ def test_421_detiene_aunque_haya_except_exception(tmp_path, reloj):
     assert reloj["dormido"] == []
 
 
-def test_variables_de_entorno(tmp_path, monkeypatch):
-    monkeypatch.setenv("HDB_RITMO_PAUSA", "30,60")
-    monkeypatch.setenv("HDB_RITMO_MAX_HORA", "40")
+def test_configuracion(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RITMO_PAUSA", (30, 60))
+    monkeypatch.setattr(config, "RITMO_DESCANSO_CADA", 25)
+    monkeypatch.setattr(config, "RITMO_DESCANSO", (300, 600))
+    monkeypatch.setattr(config, "RITMO_MAX_HORA", 40)
+    monkeypatch.setattr(config, "RITMO_MAX_DIA", 500)
     r = R.Ritmo(archivo_estado=tmp_path / "e.json")
-    assert r.pausa == (30.0, 60.0) and r.max_por_hora == 40
+    assert r.pausa == (30, 60)
+    assert r.descanso_cada == 25
+    assert r.descanso == (300, 600)
+    assert r.max_por_hora == 40
+    assert r.max_por_dia == 500

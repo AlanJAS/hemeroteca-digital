@@ -7,28 +7,22 @@
 - Esperas crecientes cuando una página falla seguido.
 - Si el visor muestra "HTTP ERROR 421", detiene el programa (BloqueoIP).
 
-Se ajusta con variables de entorno:
-  HDB_RITMO_PAUSA=20,45          segundos entre páginas (mín,máx)
-  HDB_RITMO_DESCANSO_CADA=50     páginas entre descansos largos
-  HDB_RITMO_DESCANSO=600,1200    duración del descanso largo (mín,máx)
-  HDB_RITMO_MAX_HORA=60          tope de páginas por hora (0 = sin tope)
-  HDB_RITMO_MAX_DIA=0            tope de páginas por día (0 = sin tope)
+Los parámetros del ritmo se configuran en src/config.py.
 
 El tope es por proceso: no correr varias capturas a la vez desde la misma IP.
 """
 
 import json
 import logging
-import os
 import random
 import re
 import time
 
-from src.config import CACHE_DIR
+from src import config
 
 logger = logging.getLogger(__name__)
 
-ARCHIVO_ESTADO = CACHE_DIR / "ritmo_estado.json"
+ARCHIVO_ESTADO = config.CACHE_DIR / "ritmo_estado.json"
 
 
 class BloqueoIP(SystemExit):
@@ -37,19 +31,6 @@ class BloqueoIP(SystemExit):
     Hereda de SystemExit para que los `except Exception` del bucle de captura
     no la atrapen y el programa realmente se detenga.
     """
-
-
-def _rango(nombre, defecto):
-    valor = os.environ.get(nombre)
-    if not valor:
-        return defecto
-    a, b = (float(x) for x in valor.split(","))
-    return (min(a, b), max(a, b))
-
-
-def _entero(nombre, defecto):
-    valor = os.environ.get(nombre)
-    return int(valor) if valor else defecto
 
 
 def codigo_error_http(driver):
@@ -67,13 +48,13 @@ def codigo_error_http(driver):
 class Ritmo:
     def __init__(self, pausa=None, descanso_cada=None, descanso=None,
                  max_por_hora=None, max_por_dia=None, archivo_estado=None):
-        self.pausa = pausa or _rango("HDB_RITMO_PAUSA", (20, 45))
-        self.descanso_cada = descanso_cada or _entero("HDB_RITMO_DESCANSO_CADA", 50)
-        self.descanso = descanso or _rango("HDB_RITMO_DESCANSO", (600, 1200))
+        self.pausa = pausa or config.RITMO_PAUSA
+        self.descanso_cada = descanso_cada or config.RITMO_DESCANSO_CADA
+        self.descanso = descanso or config.RITMO_DESCANSO
         self.max_por_hora = (max_por_hora if max_por_hora is not None
-                             else _entero("HDB_RITMO_MAX_HORA", 60))
+                             else config.RITMO_MAX_HORA)
         self.max_por_dia = (max_por_dia if max_por_dia is not None
-                            else _entero("HDB_RITMO_MAX_DIA", 0))
+                            else config.RITMO_MAX_DIA)
         self.archivo = archivo_estado or ARCHIVO_ESTADO
         self._hist = self._cargar()
         self._desde_descanso = 0

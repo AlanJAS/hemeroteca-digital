@@ -56,6 +56,13 @@ HUMAN_DELAY_MAX = float(os.environ.get("HDB_PAUSA_MAX", "4.0"))  # delay máximo
 # Espera base antes de reintentar una página que falló (se duplica en cada intento).
 PAUSA_REINTENTO = float(os.environ.get("HDB_PAUSA_REINTENTO", "10"))
 
+# Ritmo de captura
+RITMO_PAUSA = (20, 45)          # segundos entre páginas (mín, máx)
+RITMO_DESCANSO_CADA = 50        # páginas entre descansos largos
+RITMO_DESCANSO = (600, 1200)    # duración del descanso largo (segundos)
+RITMO_MAX_HORA = 60             # máximo de páginas por hora (0 = sin tope)
+RITMO_MAX_DIA = 0               # máximo de páginas por día (0 = sin tope)
+
 # OCR
 TESSDATA_LANGS = ("por", "eng")  # por = páginas, eng = CAPTCHA
 
