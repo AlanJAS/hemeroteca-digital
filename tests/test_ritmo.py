@@ -1,0 +1,88 @@
+import pytest
+
+from src.scraping import ritmo as R
+
+
+@pytest.fixture
+def reloj(monkeypatch):
+    estado = {"t": 1_000_000.0, "dormido": []}
+
+    def sleep(s):
+        estado["dormido"].append(s)
+        estado["t"] += s
+
+    monkeypatch.setattr(R.time, "time", lambda: estado["t"])
+    monkeypatch.setattr(R.time, "sleep", sleep)
+    return estado
+
+
+class DriverFalso:
+    def __init__(self, texto):
+        self.texto = texto
+
+    def execute_script(self, js):
+        return self.texto
+
+
+def _capturar(r, reloj, n, seg_por_pagina=10):
+    for _ in range(n):
+        r.antes_de_pagina()
+        reloj["t"] += seg_por_pagina
+        r.pagina_ok()
+
+
+def test_tope_por_hora(tmp_path, reloj):
+    r = R.Ritmo(archivo_estado=tmp_path / "estado.json")
+    _capturar(r, reloj, 300)
+    hist = r._hist
+    peor = max(sum(1 for t in hist if a <= t < a + 3600) for a in hist)
+    assert peor <= 60
+    horas = (reloj["t"] - 1_000_000) / 3600
+    assert 300 / horas <= 60
+
+
+def test_tope_sobrevive_reinicio(tmp_path, reloj):
+    archivo = tmp_path / "estado.json"
+    r = R.Ritmo(archivo_estado=archivo, pausa=(0.1, 0.2))
+    _capturar(r, reloj, 60, seg_por_pagina=1)
+    reloj["dormido"].clear()
+    r2 = R.Ritmo(archivo_estado=archivo, pausa=(0.1, 0.2))
+    assert len(r2._hist) == 60
+    primera = r2._hist[0]
+    r2.antes_de_pagina()
+    assert reloj["t"] >= primera + 3600  # esperó a que se libere la hora
+
+
+def test_descanso_largo(tmp_path, reloj):
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json", max_por_hora=0,
+                pausa=(1, 2), descanso_cada=5, descanso=(600, 700))
+    _capturar(r, reloj, 6)
+    assert sum(1 for s in reloj["dormido"] if s >= 600) == 1
+
+
+def test_fallas_esperan_cada_vez_mas(tmp_path, reloj):
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    for _ in range(3):
+        r.problema(DriverFalso("visor normal"))
+    a, b, c = reloj["dormido"]
+    assert 60 <= a <= 120 and 900 <= b <= 1800 and 1800 <= c <= 3600
+    r.pagina_ok()
+    assert r._fallas_seguidas == 0
+
+
+def test_421_detiene_aunque_haya_except_exception(tmp_path, reloj):
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    driver = DriverFalso("This page isn’t working\nHTTP ERROR 421\nReload")
+    with pytest.raises(SystemExit):
+        try:
+            r.problema(driver)
+        except Exception:
+            pytest.fail("BloqueoIP no debe ser atrapada por except Exception")
+    assert reloj["dormido"] == []
+
+
+def test_variables_de_entorno(tmp_path, monkeypatch):
+    monkeypatch.setenv("HDB_RITMO_PAUSA", "30,60")
+    monkeypatch.setenv("HDB_RITMO_MAX_HORA", "40")
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    assert r.pausa == (30.0, 60.0) and r.max_por_hora == 40

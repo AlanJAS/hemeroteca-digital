@@ -5,6 +5,7 @@ from pathlib import Path
 
 # Diretórios
 BASE_DIR = Path(__file__).parent.parent
+ROOT_DIR = Path('/')
 DATA_DIR = BASE_DIR / "data"
 IMAGES_DIR = DATA_DIR / "images"
 TEXT_DIR = DATA_DIR / "text"
@@ -49,8 +50,11 @@ CHROME_USER_AGENT = (
 PAGE_LOAD_TIMEOUT = 60
 IMPLICIT_WAIT = 10
 CLICK_PAUSE = 0.5  # segundos entre cliques
-HUMAN_DELAY_MIN = 0.5  # delay mínimo
-HUMAN_DELAY_MAX = 1.5  # delay máximo
+# Pausa aleatoria entre páginas (segundos) para no saturar el servidor (error 421).
+HUMAN_DELAY_MIN = float(os.environ.get("HDB_PAUSA_MIN", "2.0"))  # delay mínimo
+HUMAN_DELAY_MAX = float(os.environ.get("HDB_PAUSA_MAX", "4.0"))  # delay máximo
+# Espera base antes de reintentar una página que falló (se duplica en cada intento).
+PAUSA_REINTENTO = float(os.environ.get("HDB_PAUSA_REINTENTO", "10"))
 
 # OCR
 TESSDATA_LANGS = ("por", "eng")  # por = páginas, eng = CAPTCHA

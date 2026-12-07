@@ -18,12 +18,10 @@ from src.config import (
     CACHE_DIR,
     CLICK_PAUSE,
     IMPLICIT_WAIT,
-    HUMAN_DELAY_MIN,
-    HUMAN_DELAY_MAX,
-    PAUSA_REINTENTO,
 )
 from src.scraping.driver import human_delay
 from src.scraping.captcha import captcha_visivel, resolver_captcha
+from src.scraping.ritmo import ritmo_global
 from src.scraping.scraper_support import (
     aguardar_carregamento as _aguardar_carregamento_impl,
     download_image_task as _download_image_task,
@@ -76,6 +74,7 @@ class JornalScraper:
         self._cookie_str = None
         self._user_agent = None
         self._referer = None
+        self.ritmo = ritmo_global()
 
     def _save_cache(self):
         temp = self.cache_file.with_suffix(".tmp")
@@ -436,6 +435,7 @@ class JornalScraper:
 
         self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
         time.sleep(3)
+        self.ritmo.verificar_bloqueo(self.driver)
         self._resolver_captcha()
         self._fechar_dialog_copyright()
         self._refresh_http_headers()
@@ -469,7 +469,7 @@ class JornalScraper:
                     while global_page <= total_global and str(global_page) in self.pages_done:
                         global_page += 1
                     continue
-                confirmado = False
+                self.ritmo.antes_de_pagina()
                 sucesso = False
                 for tentativa in range(4):
                     try:
@@ -478,7 +478,6 @@ class JornalScraper:
                             if not state:
                                 self._avancar_para_pagina_global(global_page)
                                 state = WebDriverWait(self.driver, 30).until(confirm_page)
-                            confirmado = True
                             if str(global_page) not in self.pages_done:
                                 path = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
                                 qualidade, dimensions, tarefa = self._capturar_original(
@@ -488,6 +487,7 @@ class JornalScraper:
                                 self._original_sizes[str(global_page)] = list(dimensions)
                                 self.pages_done.add(str(global_page))
                                 self._save_cache()
+                                self.ritmo.pagina_ok()
                                 pasta = state["pasta"]
                                 parts = pasta.split("\\")
                                 resultados.append({
@@ -516,17 +516,17 @@ class JornalScraper:
                         except Exception as e2:
                             logger.warning("diag falhou: %s", e2)
 
-                        if tentativa < 3:
-                            # esperar ANTES de recargar: si el servidor ya respondió 421,
-                            # volver a pedirle el visor enseguida solo empeora el bloqueo
-                            espera = PAUSA_REINTENTO * 2 ** tentativa
-                            logger.info("Esperando %.0fs antes de reintentar", espera)
-                            time.sleep(espera)
+                        # esperar ANTES de recargar: si el servidor ya respondió 421,
+                        # volver a pedirle el visor enseguida solo empeora el bloqueo.
+                        # ritmo.problema corta con 421; si no, espera 1-2 min, luego
+                        # 15-30 min y luego 30-60 min si las fallas siguen seguidas.
+                        self.ritmo.problema(self.driver)
                         if tentativa >= 1 and tentativa < 3:
                             # visor possivelmente travado: recarregar e saltar de novo
                             try:
                                 self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
                                 time.sleep(3)
+                                self.ritmo.verificar_bloqueo(self.driver)
                                 self._resolver_captcha()
                                 self._fechar_dialog_copyright()
                                 self._refresh_http_headers()
@@ -538,10 +538,10 @@ class JornalScraper:
                     logger.error("Página %s pendente após 3 retries; seguindo", global_page)
                 if max_pages and visitadas >= max_pages:
                     break
-                # pausa entre páginas: cada una son varios postbacks + imágenes al servidor
-                human_delay(HUMAN_DELAY_MIN, HUMAN_DELAY_MAX)
-                if confirmado and global_page < total_global:
-                    self._proxima_pagina()
+                # La pausa entre páginas la hace ritmo.antes_de_pagina().
+                # Sin clic en "próxima": la página siguiente casi nunca quedaba
+                # confirmada y se volvía a pedir con el salto directo (2 cargas
+                # por página). Ahora se pide una sola vez, con el salto directo.
                 global_page += 1
 
         self._save_cache()
