@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +19,7 @@ from src.config import (
     CACHE_DIR,
     CLICK_PAUSE,
     IMPLICIT_WAIT,
+    LOGS_DIR,
 )
 from src.scraping.driver import human_delay
 from src.scraping.captcha import captcha_visivel, resolver_captcha
@@ -39,6 +41,10 @@ logger = logging.getLogger(__name__)
 # Quantos downloads de imagem podem ficar em andamento enquanto o navegador
 # já prepara a(s) página(s) seguinte(s). 1 = comportamento síncrono original.
 MAX_DOWNLOADS_PARALELOS = max(1, int(os.environ.get("HDB_DOWNLOADS_PARALELOS", "3")))
+
+# --reintentar, páginas capturadas antes de registrar el tamaño original: se toma
+# como reducida la que tenga menos de esta fracción del área de la mayor del acervo.
+FRACAO_AREA_REDUZIDA = 0.5
 
 
 @contextmanager
@@ -70,6 +76,10 @@ class JornalScraper:
         self.jornal_img_dir.mkdir(parents=True, exist_ok=True)
         self.cache_file = CACHE_DIR / f"{bib}_original_pages.json"
         self.pages_done = self._load_original_cache()
+        # Tamaño original de cada página ({página: [ancho, alto]}): si difiere del
+        # guardado en cache_file, la página quedó en resolución reducida.
+        self.tamanho_original_file = CACHE_DIR / f"{bib}_tamanho_original.json"
+        self._tamanho_original = self._load_tamanho_original()
         # Cache de cookies/headers (evita pedir ao driver toda página)
         self._cookie_str = None
         self._user_agent = None
@@ -77,10 +87,70 @@ class JornalScraper:
         self.ritmo = ritmo_global()
 
     def _save_cache(self):
-        temp = self.cache_file.with_suffix(".tmp")
-        temp.write_text(json.dumps(self._original_sizes, ensure_ascii=False),
-                        encoding="utf-8")
-        temp.replace(self.cache_file)
+        for arquivo, dados in ((self.cache_file, self._original_sizes),
+                               (self.tamanho_original_file, self._tamanho_original)):
+            temp = arquivo.with_suffix(".tmp")
+            temp.write_text(json.dumps(dados, ensure_ascii=False), encoding="utf-8")
+            temp.replace(arquivo)
+
+    def _load_tamanho_original(self) -> dict:
+        try:
+            dados = json.loads(self.tamanho_original_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(dados, dict):
+            return {}
+        return {str(pagina): list(tamanho) for pagina, tamanho in dados.items()}
+
+    def _paginas_reduzidas(self) -> set:
+        """Páginas guardadas en resolución menor que la original (para --reintentar).
+
+        Las capturadas desde que existe el registro de tamaño original se comparan
+        con él. Para las anteriores se usan los logs ("Resolução disponível: ...")
+        y, si no hay logs, el tamaño: menos de FRACAO_AREA_REDUZIDA del área de
+        la página más grande del acervo.
+        """
+        reduzidas = set()
+        sem_registro = set()
+        for pagina in self.pages_done:
+            original = self._tamanho_original.get(pagina)
+            if original is None:
+                sem_registro.add(pagina)
+            elif self._original_sizes[pagina] != original:
+                reduzidas.add(pagina)
+        if sem_registro:
+            nos_logs = {p for p, tamanho in self._reduzidas_nos_logs().items()
+                        if p in sem_registro and self._original_sizes[p] == tamanho}
+
+            def area(p):
+                largura, altura = self._original_sizes[p]
+                return largura * altura
+
+            maior = max((area(p) for p in self.pages_done), default=0)
+            por_tamanho = {p for p in sem_registro
+                           if area(p) < FRACAO_AREA_REDUZIDA * maior}
+            if nos_logs or por_tamanho:
+                logger.info("Acervo %s: capturas anteriores en resolución reducida: "
+                            "%s según los logs, %s según el tamaño",
+                            self.bib, len(nos_logs), len(por_tamanho - nos_logs))
+            reduzidas |= nos_logs | por_tamanho
+        return reduzidas
+
+    def _reduzidas_nos_logs(self) -> dict:
+        """{página: [ancho, alto]} de las páginas que los logs registran como reducidas."""
+        padrao = re.compile(
+            rf"Resolução disponível: {re.escape(self.bib)} página (\d+): (\d+)x(\d+) ")
+        paginas = {}
+        for arquivo in sorted(LOGS_DIR.glob("*.log")):
+            try:
+                with arquivo.open(encoding="utf-8", errors="replace") as fh:
+                    for linha in fh:
+                        m = padrao.search(linha)
+                        if m:
+                            paginas[m.group(1)] = [int(m.group(2)), int(m.group(3))]
+            except OSError as exc:
+                logger.debug("No se pudo leer el log %s: %s", arquivo, exc)
+        return paginas
 
     def _load_original_cache(self) -> set:
         from PIL import Image
@@ -345,8 +415,16 @@ class JornalScraper:
             "altura_original": original_dimensions[1],
             "resolucao_original": dimensions == original_dimensions,
         }
-        if self._original_sizes.get(str(global_page)) == list(dimensions):
+        atual = self._original_sizes.get(str(global_page))
+        if atual == list(dimensions):
             return qualidade, dimensions, None
+        if (atual and not qualidade["resolucao_original"]
+                and dimensions[0] * dimensions[1] <= atual[0] * atual[1]):
+            # --reintentar sin mejora: se queda la imagen que ya estaba.
+            logger.info("Página %s sigue sin resolución original; se mantiene %sx%s",
+                        global_page, *atual)
+            qualidade.update(largura=atual[0], altura=atual[1])
+            return qualidade, tuple(atual), None
         cdp_data = self._imagem_cdp(src)
         self._refresh_http_headers()
         tarefa = pool.submit(
@@ -406,9 +484,12 @@ class JornalScraper:
         """Obtém todo o estado da página em uma única chamada JS."""
         return _get_state_js_impl(self.driver)
 
-    def scrape_todas_paginas(self, max_pages: int = 0) -> list[dict]:
-        """Percorre o acervo, preservando lacunas para uma execução posterior."""
-        import re
+    def scrape_todas_paginas(self, max_pages: int = 0, reintentar: bool = False) -> list[dict]:
+        """Percorre o acervo, preservando lacunas para uma execução posterior.
+
+        Com reintentar=True também volta às páginas guardadas em resolução
+        reduzida, para tentar baixar a original. Sem ele, não as toca.
+        """
         from urllib.parse import urlsplit
         from selenium.webdriver.support.ui import WebDriverWait
 
@@ -423,15 +504,27 @@ class JornalScraper:
             logger.warning("Acervo %s ignorado: total de páginas desconhecido", self.bib)
             return []
 
+        reduzidas = set()
+        if reintentar:
+            reduzidas = {p for p in self._paginas_reduzidas() if int(p) <= total_global}
+            logger.info("Acervo %s: %s páginas en resolución reducida para reintentar",
+                        self.bib, len(reduzidas))
+
+        def pendente(n):
+            # falta, o (solo con --reintentar) quedó en resolución reducida
+            return str(n) not in self.pages_done or str(n) in reduzidas
+
         complete_file = self.cache_file.with_name(f"{self.bib}_original_complete.json")
         global_page = 1
-        while str(global_page) in self.pages_done:
+        while global_page <= total_global and not pendente(global_page):
             global_page += 1
         if global_page > total_global:
             self._marcar_fim(complete_file, total_global)
             logger.info("Acervo %s já capturado: %s páginas", self.bib, total_global)
             return []
-        complete_file.unlink(missing_ok=True)
+        if not all(str(n) in self.pages_done for n in range(1, total_global + 1)):
+            complete_file.unlink(missing_ok=True)
+        mejoradas = 0
 
         url_visor = f"{HDB_DOCREADER_URL}?bib={self.bib}"
 
@@ -477,9 +570,9 @@ class JornalScraper:
         # precisam ocorrer enquanto o JPEG daquela página ainda está disponível.
         with ThreadPoolExecutor(max_workers=1) as pool:
             while global_page <= total_global and (not max_pages or visitadas < max_pages):
-                if str(global_page) in self.pages_done:
+                if not pendente(global_page):
                     # ya descargada: avanzar sin tocar el navegador
-                    while global_page <= total_global and str(global_page) in self.pages_done:
+                    while global_page <= total_global and not pendente(global_page):
                         global_page += 1
                     continue
                 self.ritmo.antes_de_pagina()
@@ -492,14 +585,20 @@ class JornalScraper:
                             if not state:
                                 self._avancar_para_pagina_global(global_page)
                                 state = WebDriverWait(self.driver, 30).until(confirm_page)
-                            if str(global_page) not in self.pages_done:
+                            if pendente(global_page):
                                 path = self.jornal_img_dir / f"{self.bib}_{global_page:05d}.jpg"
                                 qualidade, dimensions, tarefa = self._capturar_original(
                                     path, global_page, pool)
                                 if tarefa is not None:
                                     tarefa.result()
-                                self._original_sizes[str(global_page)] = list(dimensions)
-                                self.pages_done.add(str(global_page))
+                                pagina = str(global_page)
+                                if pagina in reduzidas and qualidade["resolucao_original"]:
+                                    mejoradas += 1
+                                reduzidas.discard(pagina)  # un intento por corrida
+                                self._original_sizes[pagina] = list(dimensions)
+                                self._tamanho_original[pagina] = [
+                                    qualidade["largura_original"], qualidade["altura_original"]]
+                                self.pages_done.add(pagina)
                                 self._save_cache()
                                 self.ritmo.pagina_ok()
                                 pasta = state["pasta"]
@@ -568,6 +667,9 @@ class JornalScraper:
             self._marcar_fim(complete_file, total_global)
         logger.info("Jornal %s: %s novas páginas; pendentes nesta execução: %s; total: %s",
                     self.nome, len(resultados), falhas, total_global)
+        if reintentar:
+            logger.info("Jornal %s: %s páginas reducidas ahora en resolución original",
+                        self.nome, mejoradas)
         return resultados
 
     def _fim_confirmado(self):
@@ -628,7 +730,8 @@ class JornalScraper:
         _aguardar_carregamento_impl(self.driver, timeout=timeout)
 
 
-def scrape_jornal(driver, bib: str, nome: str, max_pages: int = 0) -> list[dict]:
+def scrape_jornal(driver, bib: str, nome: str, max_pages: int = 0,
+                  reintentar: bool = False) -> list[dict]:
     """Função de conveniência para scraping de um jornal."""
     scraper = JornalScraper(driver, bib, nome)
-    return scraper.scrape_todas_paginas(max_pages=max_pages)
+    return scraper.scrape_todas_paginas(max_pages=max_pages, reintentar=reintentar)

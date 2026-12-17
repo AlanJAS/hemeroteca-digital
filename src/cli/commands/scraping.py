@@ -46,7 +46,9 @@ def register_scraping_commands(cli) -> None:
     @click.option("--bib", default=None, help="Código do acervo específico")
     @click.option("--max-pages", default=0, help="Limite de páginas por jornal (0 = sem limite)")
     @click.option("--headless/--no-headless", default=False, help="Modo headless do Chrome (default: visual para CAPTCHA)")
-    def capturar(bib, max_pages, headless):
+    @click.option("--reintentar", is_flag=True,
+                  help="Volver a las páginas guardadas en resolución reducida para intentar bajar la original")
+    def capturar(bib, max_pages, headless, reintentar):
         """Captura páginas dos jornais (scraping + download de imagens)."""
         from src.scraping.acervos import buscar_acervos, catalogo_disponivel
         from src.scraping.driver import create_driver
@@ -69,7 +71,8 @@ def register_scraping_commands(cli) -> None:
                     f"Jornal: [bold]{acervo['nome']}[/bold] ({acervo['bib']})"
                 )
                 try:
-                    resultados = scrape_jornal(driver, acervo["bib"], acervo["nome"], max_pages=max_pages)
+                    resultados = scrape_jornal(driver, acervo["bib"], acervo["nome"],
+                                               max_pages=max_pages, reintentar=reintentar)
                     total_paginas += len(resultados)
                     console.print(f"  -> {len(resultados)} páginas capturadas")
                 except Exception as exc:
