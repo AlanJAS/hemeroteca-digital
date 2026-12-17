@@ -433,12 +433,25 @@ class JornalScraper:
             return []
         complete_file.unlink(missing_ok=True)
 
-        self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
-        time.sleep(3)
-        self.ritmo.verificar_bloqueo(self.driver)
-        self._resolver_captcha()
-        self._fechar_dialog_copyright()
-        self._refresh_http_headers()
+        url_visor = f"{HDB_DOCREADER_URL}?bib={self.bib}"
+
+        def abrir_visor(recarregar=True):
+            """Abre (ou recarrega) o visor e o deixa pronto para capturar.
+
+            Com HTTP 421, ritmo.verificar_bloqueo espera e recarrega até o
+            servidor liberar. Devolve True se houve bloqueio 421.
+            """
+            bloqueio = False
+            if recarregar:
+                self.driver.get(url_visor)
+                time.sleep(3)
+                bloqueio = self.ritmo.verificar_bloqueo(self.driver, url_visor)
+            self._resolver_captcha()
+            self._fechar_dialog_copyright()
+            self._refresh_http_headers()
+            return bloqueio
+
+        abrir_visor()
         logger.info("Acervo %s: páginas %s a %s", self.bib, global_page, total_global)
 
         resultados = []
@@ -471,7 +484,8 @@ class JornalScraper:
                     continue
                 self.ritmo.antes_de_pagina()
                 sucesso = False
-                for tentativa in range(4):
+                tentativa = 0
+                while tentativa < 4:
                     try:
                         with _sem_implicit_wait(self.driver):
                             state = confirm_page(self.driver)
@@ -518,20 +532,25 @@ class JornalScraper:
 
                         # esperar ANTES de recargar: si el servidor ya respondió 421,
                         # volver a pedirle el visor enseguida solo empeora el bloqueo.
-                        # ritmo.problema corta con 421; si no, espera 1-2 min, luego
-                        # 15-30 min y luego 30-60 min si las fallas siguen seguidas.
-                        self.ritmo.problema(self.driver)
+                        # Con 421, ritmo.problema espera RITMO_ESPERA_421 (2 h), recarga
+                        # el visor y repite la espera mientras siga el 421. Si no, espera
+                        # 1-2 min, luego 15-30 min y luego 30-60 min si las fallas siguen.
+                        if self.ritmo.problema(self.driver, url_visor, exc):
+                            # El bloqueo ya pasó y el visor quedó recargado:
+                            # este intento no cuenta.
+                            try:
+                                abrir_visor(recarregar=False)
+                            except Exception as e3:
+                                logger.warning("Preparo do visor após 421 falhou: %s", e3)
+                            continue
                         if tentativa >= 1 and tentativa < 3:
                             # visor possivelmente travado: recarregar e saltar de novo
                             try:
-                                self.driver.get(f"{HDB_DOCREADER_URL}?bib={self.bib}")
-                                time.sleep(3)
-                                self.ritmo.verificar_bloqueo(self.driver)
-                                self._resolver_captcha()
-                                self._fechar_dialog_copyright()
-                                self._refresh_http_headers()
+                                if abrir_visor():
+                                    continue  # houve 421 na recarga: não conta
                             except Exception as e3:
                                 logger.warning("Recarga do visor falhou: %s", e3)
+                        tentativa += 1
                 visitadas += 1
                 if not sucesso:
                     falhas.append(global_page)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import ssl
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -38,6 +39,10 @@ def download_image_task(img_src, img_file, cookie_str, user_agent, referer):
                 with open(img_file, "wb") as fh:
                     fh.write(data)
                 return img_file
+    except urllib.error.HTTPError as exc:
+        if exc.code == 421:
+            raise  # IP bloqueada: Ritmo espera y reintenta (ver ritmo.py)
+        logger.debug("Download falhou %s: %s", img_file.name, exc)
     except Exception as exc:
         logger.debug("Download falhou %s: %s", img_file.name, exc)
     return None

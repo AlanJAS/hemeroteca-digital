@@ -17,12 +17,28 @@ def reloj(monkeypatch):
     return estado
 
 
+ERROR_421 = "This page isn’t working\nHTTP ERROR 421\nReload"
+
+
 class DriverFalso:
-    def __init__(self, texto):
-        self.texto = texto
+    """Muestra el primer texto; cada get() pasa al siguiente (el último queda)."""
+
+    def __init__(self, *textos):
+        self.textos = list(textos)
+        self.current_url = "https://visor/actual"
+        self.urls = []
 
     def execute_script(self, js):
-        return self.texto
+        return self.textos[0]
+
+    def get(self, url):
+        self.urls.append(url)
+        if len(self.textos) > 1:
+            self.textos.pop(0)
+
+
+def _esperas_421(reloj):
+    return [s for s in reloj["dormido"] if s >= 3600]
 
 
 def _capturar(r, reloj, n, seg_por_pagina=10):
@@ -71,15 +87,54 @@ def test_fallas_esperan_cada_vez_mas(tmp_path, reloj):
     assert r._fallas_seguidas == 0
 
 
-def test_421_detiene_aunque_haya_except_exception(tmp_path, reloj):
+def test_421_espera_2_horas_y_reintenta(tmp_path, reloj):
     r = R.Ritmo(archivo_estado=tmp_path / "e.json")
-    driver = DriverFalso("This page isn’t working\nHTTP ERROR 421\nReload")
+    driver = DriverFalso(ERROR_421, "visor normal")
+    assert r.problema(driver, url="https://visor") is True
+    assert _esperas_421(reloj) == [7200]
+    assert driver.urls == ["https://visor"]
+    assert r._fallas_seguidas == 0
+
+
+def test_421_sigue_esperando_mientras_dure(tmp_path, reloj):
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    driver = DriverFalso(ERROR_421, ERROR_421, ERROR_421, "visor normal")
+    assert r.verificar_bloqueo(driver) is True
+    assert _esperas_421(reloj) == [7200, 7200, 7200]
+    assert driver.urls == ["https://visor/actual"] * 3  # sin url: recarga la actual
+
+
+def test_421_en_descarga_http(tmp_path, reloj):
+    import urllib.error
+
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    exc = urllib.error.HTTPError("https://img", 421, "Misdirected Request", {}, None)
+    assert r.problema(DriverFalso("visor normal"), url="https://visor", exc=exc) is True
+    assert _esperas_421(reloj) == [7200]
+
+
+def test_sin_421_no_hay_espera_larga(tmp_path, reloj):
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    assert r.verificar_bloqueo(DriverFalso("visor normal")) is False
+    assert r.problema(DriverFalso("visor normal")) is False
+    assert reloj["dormido"] and max(reloj["dormido"]) <= 120
+
+
+def test_421_espera_configurable(tmp_path, reloj, monkeypatch):
+    monkeypatch.setattr(config, "RITMO_ESPERA_421", 1800)
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    r.verificar_bloqueo(DriverFalso(ERROR_421, ERROR_421, "visor normal"))
+    assert [s for s in reloj["dormido"] if s >= 1800] == [1800, 1800]
+
+
+def test_421_con_tope_de_esperas_detiene(tmp_path, reloj):
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json", max_esperas_421=2)
     with pytest.raises(SystemExit):
         try:
-            r.problema(driver)
+            r.problema(DriverFalso(ERROR_421))
         except Exception:
             pytest.fail("BloqueoIP no debe ser atrapada por except Exception")
-    assert reloj["dormido"] == []
+    assert _esperas_421(reloj) == [7200, 7200]
 
 
 def test_configuracion(tmp_path, monkeypatch):
@@ -88,9 +143,13 @@ def test_configuracion(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "RITMO_DESCANSO", (300, 600))
     monkeypatch.setattr(config, "RITMO_MAX_HORA", 40)
     monkeypatch.setattr(config, "RITMO_MAX_DIA", 500)
+    monkeypatch.setattr(config, "RITMO_ESPERA_421", 3600)
+    monkeypatch.setattr(config, "RITMO_MAX_ESPERAS_421", 5)
     r = R.Ritmo(archivo_estado=tmp_path / "e.json")
     assert r.pausa == (30, 60)
     assert r.descanso_cada == 25
     assert r.descanso == (300, 600)
     assert r.max_por_hora == 40
     assert r.max_por_dia == 500
+    assert r.espera_421 == 3600
+    assert r.max_esperas_421 == 5

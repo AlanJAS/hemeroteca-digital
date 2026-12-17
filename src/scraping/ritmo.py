@@ -5,7 +5,9 @@
 - Tope de páginas por hora (y opcional por día). El historial se guarda en
   data/cache/ritmo_estado.json para que reiniciar el script no lo resetee.
 - Esperas crecientes cuando una página falla seguido.
-- Si el visor muestra "HTTP ERROR 421", detiene el programa (BloqueoIP).
+- Si el servidor responde HTTP 421 (IP bloqueada), espera RITMO_ESPERA_421
+  (2 h por defecto), recarga y vuelve a probar; si sigue bloqueado, espera
+  otra vez, sin límite salvo que se fije RITMO_MAX_ESPERAS_421.
 
 Los parámetros del ritmo se configuran en src/config.py.
 
@@ -17,6 +19,7 @@ import logging
 import random
 import re
 import time
+import urllib.error
 
 from src import config
 
@@ -26,11 +29,17 @@ ARCHIVO_ESTADO = config.CACHE_DIR / "ritmo_estado.json"
 
 
 class BloqueoIP(SystemExit):
-    """El servidor bloqueó la IP (HTTP 421).
+    """La IP sigue bloqueada (HTTP 421) tras todas las esperas permitidas.
 
-    Hereda de SystemExit para que los `except Exception` del bucle de captura
-    no la atrapen y el programa realmente se detenga.
+    Solo se lanza si RITMO_MAX_ESPERAS_421 > 0. Hereda de SystemExit para que
+    los `except Exception` del bucle de captura no la atrapen y el programa
+    realmente se detenga.
     """
+
+
+def es_error_421(exc):
+    """True si la excepción es una respuesta HTTP 421 (descarga por urllib)."""
+    return isinstance(exc, urllib.error.HTTPError) and exc.code == 421
 
 
 def codigo_error_http(driver):
@@ -47,7 +56,8 @@ def codigo_error_http(driver):
 
 class Ritmo:
     def __init__(self, pausa=None, descanso_cada=None, descanso=None,
-                 max_por_hora=None, max_por_dia=None, archivo_estado=None):
+                 max_por_hora=None, max_por_dia=None, archivo_estado=None,
+                 espera_421=None, max_esperas_421=None):
         self.pausa = pausa or config.RITMO_PAUSA
         self.descanso_cada = descanso_cada or config.RITMO_DESCANSO_CADA
         self.descanso = descanso or config.RITMO_DESCANSO
@@ -55,6 +65,9 @@ class Ritmo:
                              else config.RITMO_MAX_HORA)
         self.max_por_dia = (max_por_dia if max_por_dia is not None
                             else config.RITMO_MAX_DIA)
+        self.espera_421 = espera_421 or config.RITMO_ESPERA_421
+        self.max_esperas_421 = (max_esperas_421 if max_esperas_421 is not None
+                                else config.RITMO_MAX_ESPERAS_421)
         self.archivo = archivo_estado or ARCHIVO_ESTADO
         self._hist = self._cargar()
         self._desde_descanso = 0
@@ -84,9 +97,15 @@ class Ritmo:
         self._fallas_seguidas = 0
         self._factor = max(1.0, self._factor * 0.9)
 
-    def problema(self, driver=None):
-        """Llamar en cada intento fallido: corta si hay 421, si no espera."""
-        self.verificar_bloqueo(driver)
+    def problema(self, driver=None, url=None, exc=None):
+        """Llamar en cada intento fallido.
+
+        Si la falla es un bloqueo 421, espera hasta que se levante (ver
+        verificar_bloqueo) y devuelve True: el navegador ya quedó recargado
+        en `url`. Si no, aplica las esperas crecientes y devuelve False.
+        """
+        if self.verificar_bloqueo(driver, url, exc):
+            return True
         self._fallas_seguidas += 1
         self._factor = min(4.0, self._factor * 1.5)
         n = self._fallas_seguidas
@@ -97,11 +116,51 @@ class Ritmo:
         else:
             espera = random.uniform(1800, 3600)
         self._dormir(espera, f"{n} falla(s) seguida(s)")
+        return False
 
-    def verificar_bloqueo(self, driver):
-        if driver is not None and codigo_error_http(driver) == 421:
-            logger.error("HTTP 421: el servidor bloqueó la IP. Se detiene la captura.")
-            raise BloqueoIP("Bloqueo HTTP 421: captura detenida")
+    def verificar_bloqueo(self, driver, url=None, exc=None):
+        """Si hay HTTP 421, espera y reintenta hasta que el servidor responda.
+
+        Cada espera dura self.espera_421 segundos. Después recarga `url` (o la
+        dirección actual del navegador) y vuelve a mirar: si sigue el 421,
+        espera otra vez. Con max_esperas_421 > 0, tras esa cantidad de esperas
+        lanza BloqueoIP; con 0 (por defecto) sigue esperando sin límite.
+
+        Devuelve True si hubo bloqueo (ya superado) y False si no lo hubo.
+        """
+        bloqueo = es_error_421(exc) or (
+            driver is not None and codigo_error_http(driver) == 421)
+        if not bloqueo:
+            return False
+        esperas = 0
+        while True:
+            if self.max_esperas_421 and esperas >= self.max_esperas_421:
+                logger.error("HTTP 421: la IP sigue bloqueada tras %d espera(s). "
+                             "Se detiene la captura.", esperas)
+                raise BloqueoIP("Bloqueo HTTP 421: captura detenida")
+            esperas += 1
+            reintento = time.strftime(
+                "%d/%m %H:%M", time.localtime(time.time() + self.espera_421))
+            logger.warning("HTTP 421: el servidor bloqueó la IP. Espera n.º %d de "
+                           "%.0f min; nuevo intento el %s",
+                           esperas, self.espera_421 / 60, reintento)
+            self._dormir(self.espera_421)
+            if driver is None:
+                break
+            try:
+                driver.get(url or driver.current_url)
+                time.sleep(3)
+            except Exception as e:
+                # No es un 421: que sigan los reintentos normales del llamador.
+                logger.warning("Recarga tras la espera por 421 falló: %s", e)
+                break
+            if codigo_error_http(driver) != 421:
+                logger.info("Bloqueo 421 superado tras %d espera(s)", esperas)
+                break
+        # Retomar más despacio: el 421 suele venir de pedir demasiado rápido.
+        self._fallas_seguidas = 0
+        self._factor = min(4.0, self._factor * 1.5)
+        return True
 
     # ---------- internos ----------
 
