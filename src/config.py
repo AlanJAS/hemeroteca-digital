@@ -62,10 +62,8 @@ RITMO_DESCANSO_CADA = 50        # páginas entre descansos largos
 RITMO_DESCANSO = (600, 1200)    # duración del descanso largo (segundos)
 RITMO_MAX_HORA = 60             # máximo de páginas por hora (0 = sin tope)
 RITMO_MAX_DIA = 0               # máximo de páginas por día (0 = sin tope)
-# Bloqueo de IP (HTTP 421): esperar y volver a intentar en vez de detener la captura.
-# Si tras la espera sigue el 421, se espera otra vez el mismo tiempo.
-RITMO_ESPERA_421 = float(os.environ.get("HDB_ESPERA_421", "7200"))  # segundos (7200 = 2 h)
-RITMO_MAX_ESPERAS_421 = int(os.environ.get("HDB_MAX_ESPERAS_421", "0"))  # 0 = sin límite
+RITMO_ESPERA_421 =  7200        # tiempo espera ante error 421
+RITMO_MAX_ESPERAS_421 = 0       # cuantas veces reintenta, si 0, indefinido
 
 # OCR
 TESSDATA_LANGS = ("por", "eng")  # por = páginas, eng = CAPTCHA
