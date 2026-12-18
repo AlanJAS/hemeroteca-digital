@@ -45,14 +45,18 @@ def entorno(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _guardar(paginas, originales=None):
-    """Simula capturas previas: {página: (ancho, alto)} -> JPEG + cache del scraper."""
+def _guardar(paginas, originales=None, anotar=True):
+    """Simula capturas previas: {página: (ancho, alto)} -> JPEG + cache del scraper.
+
+    anotar=False: imágenes bajadas por otro comando (no figuran en el cache).
+    """
     carpeta = S.IMAGES_DIR / BIB
     carpeta.mkdir(exist_ok=True)
     for n, tamanho in paginas.items():
         Image.new("L", tamanho).save(carpeta / f"{BIB}_{n:05d}.jpg", "JPEG")
-    (S.CACHE_DIR / f"{BIB}_original_pages.json").write_text(
-        json.dumps({str(n): list(t) for n, t in paginas.items()}))
+    if anotar:
+        (S.CACHE_DIR / f"{BIB}_original_pages.json").write_text(
+            json.dumps({str(n): list(t) for n, t in paginas.items()}))
     if originales is not None:
         (S.CACHE_DIR / f"{BIB}_tamanho_original.json").write_text(
             json.dumps({str(n): list(t) for n, t in originales.items()}))
@@ -137,3 +141,38 @@ def test_reintentar_vuelve_a_reducidas_y_faltantes(entorno, monkeypatch):
     sc2, pedidas2 = _scraper(entorno, monkeypatch, total=4)
     assert sc2.scrape_todas_paginas(reintentar=True) == []
     assert pedidas2 == []
+
+
+# --- sin --reintentar alcanza el nombre del archivo; el tamaño solo con --reintentar ---
+
+def _archivos_sueltos():
+    """1 y 3 bajadas por otro comando (sin cache), 2 dañada, más nombres que no cuentan."""
+    _guardar({1: ORIGINAL, 3: (300, 450)}, anotar=False)
+    carpeta = S.IMAGES_DIR / BIB
+    (carpeta / f"{BIB}_00002.jpg").write_bytes(b"no es un jpeg")
+    (carpeta / f"{BIB}_4.jpg").write_bytes(b"nombre sin ceros")
+    (carpeta / f"{BIB}_00005.jpg.part").write_bytes(b"descarga a medias")
+
+
+def test_saltea_toda_imagen_con_el_nombre_correcto(entorno, monkeypatch):
+    _archivos_sueltos()
+    sc, pedidas = _scraper(entorno, monkeypatch, total=5)
+    assert sc.pages_done == {"1", "2", "3"}
+    sc.scrape_todas_paginas()
+    assert pedidas == [4, 5]  # ni la dañada ni la reducida se tocan
+
+
+def test_reintentar_verifica_el_tamano_de_cada_imagen(entorno, monkeypatch):
+    _archivos_sueltos()
+    sc, pedidas = _scraper(entorno, monkeypatch, total=5)
+    sc.scrape_todas_paginas(reintentar=True)
+    assert pedidas == [2, 3, 4, 5]  # 2 no se abre, 3 es chica, 4 y 5 faltan
+
+
+def test_reintentar_usa_el_tamano_real_y_no_el_anotado(entorno, monkeypatch):
+    _guardar({1: ORIGINAL, 2: (300, 450)}, originales={1: ORIGINAL, 2: ORIGINAL})
+    # el cache dice que la 2 está en original, pero el archivo es el reducido
+    (S.CACHE_DIR / f"{BIB}_original_pages.json").write_text(
+        json.dumps({"1": list(ORIGINAL), "2": list(ORIGINAL)}))
+    sc, _ = _scraper(entorno, monkeypatch, total=2)
+    assert sc._paginas_reduzidas() == {"2"}

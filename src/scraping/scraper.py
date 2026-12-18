@@ -105,14 +105,32 @@ class JornalScraper:
     def _paginas_reduzidas(self) -> set:
         """Páginas guardadas en resolución menor que la original (para --reintentar).
 
+        Es el único lugar donde se mira el tamaño de las imágenes ya bajadas:
+        se lee el real de cada archivo, y las que no se pueden abrir también
+        se vuelven a bajar.
+
         Las capturadas desde que existe el registro de tamaño original se comparan
         con él. Para las anteriores se usan los logs ("Resolução disponível: ...")
         y, si no hay logs, el tamaño: menos de FRACAO_AREA_REDUZIDA del área de
         la página más grande del acervo.
         """
+        from PIL import Image
+
+        logger.info("Acervo %s: verificando el tamaño de %s imágenes...",
+                    self.bib, len(self.pages_done))
         reduzidas = set()
-        sem_registro = set()
         for pagina in self.pages_done:
+            try:
+                path = self.jornal_img_dir / f"{self.bib}_{int(pagina):05d}.jpg"
+                with Image.open(path) as img:
+                    self._original_sizes[pagina] = list(img.size)
+            except Exception:
+                self._original_sizes.pop(pagina, None)
+                reduzidas.add(pagina)  # no se puede abrir: volver a bajarla
+        if reduzidas:
+            logger.info("Acervo %s: %s imágenes no se pueden abrir", self.bib, len(reduzidas))
+        sem_registro = set()
+        for pagina in self.pages_done - reduzidas:
             original = self._tamanho_original.get(pagina)
             if original is None:
                 sem_registro.add(pagina)
@@ -126,7 +144,7 @@ class JornalScraper:
                 largura, altura = self._original_sizes[p]
                 return largura * altura
 
-            maior = max((area(p) for p in self.pages_done), default=0)
+            maior = max((area(p) for p in self.pages_done - reduzidas), default=0)
             por_tamanho = {p for p in sem_registro
                            if area(p) < FRACAO_AREA_REDUZIDA * maior}
             if nos_logs or por_tamanho:
@@ -153,31 +171,33 @@ class JornalScraper:
         return paginas
 
     def _load_original_cache(self) -> set:
-        from PIL import Image
+        """Páginas ya descargadas: toda imagen {bib}_{página:05d}.jpg de la carpeta.
 
-        self._original_sizes = {}
-        if not self.cache_file.exists():
-            return set()
-        saved = json.loads(self.cache_file.read_text(encoding="utf-8"))
-        if not isinstance(saved, dict):
-            return set()
+        Basta el nombre: no se abre ninguna imagen (el tamaño solo se verifica
+        con --reintentar). De cache_file se toma el tamaño con que se bajó cada
+        página, si se conoce.
+        """
         pages = set()
-        for number, dimensions in saved.items():
-            try:
-                number = int(number)
-                if number < 1:
-                    continue
-                path = self.jornal_img_dir / f"{self.bib}_{number:05d}.jpg"
-                with Image.open(path) as img:
-                    if img.format != "JPEG" or img.size != tuple(dimensions):
-                        continue
-                    img.verify()
-                with Image.open(path) as img:
-                    img.load()
-                self._original_sizes[str(number)] = list(dimensions)
-                pages.add(str(number))
-            except Exception:
-                continue
+        try:
+            nomes = os.listdir(self.jornal_img_dir)
+        except OSError:
+            nomes = []
+        padrao = re.compile(rf"{re.escape(self.bib)}_(\d+)\.jpg")
+        for nome in nomes:
+            m = padrao.fullmatch(nome)
+            if m and int(m.group(1)) >= 1 and nome == f"{self.bib}_{int(m.group(1)):05d}.jpg":
+                pages.add(str(int(m.group(1))))
+        try:
+            saved = json.loads(self.cache_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        # solo las que siguen en la carpeta: un tamaño anotado sin imagen
+        # haría creer que la página ya está bajada
+        self._original_sizes = {
+            str(number): list(dimensions) for number, dimensions in saved.items()
+            if str(number) in pages and isinstance(dimensions, list) and len(dimensions) == 2}
         return pages
 
     def _imagem_cdp(self, src):
