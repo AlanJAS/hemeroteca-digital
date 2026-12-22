@@ -8,6 +8,8 @@
 - Si el servidor responde HTTP 421 (IP bloqueada), espera RITMO_ESPERA_421
   (2 h por defecto), recarga y vuelve a probar; si sigue bloqueado, espera
   otra vez, sin límite salvo que se fije RITMO_MAX_ESPERAS_421.
+- Opcionalmente reinicia el ZTE F680 una vez por episodio de 421, sin
+  reducir la espera del servidor ni resetear los límites de captura.
 
 Los parámetros del ritmo se configuran en src/config.py.
 
@@ -73,6 +75,7 @@ class Ritmo:
         self._desde_descanso = 0
         self._fallas_seguidas = 0
         self._factor = 1.0  # sube con las fallas, baja con las páginas OK
+        self._reinicio_421_intentado = False
 
     # ---------- puntos de enganche ----------
 
@@ -95,6 +98,7 @@ class Ritmo:
         self._guardar()
         self._desde_descanso += 1
         self._fallas_seguidas = 0
+        self._reinicio_421_intentado = False
         self._factor = max(1.0, self._factor * 0.9)
 
     def problema(self, driver=None, url=None, exc=None):
@@ -132,6 +136,14 @@ class Ritmo:
             driver is not None and codigo_error_http(driver) == 421)
         if not bloqueo:
             return False
+        # No repetir el reinicio hasta que se haya guardado otra página.
+        # Incluso si falla la llamada, el router podría haber recibido la orden.
+        espera_reconexion = 0
+        if not self._reinicio_421_intentado and config.ZTE_USER and config.ZTE_PASS:
+            self._reinicio_421_intentado = True
+            self._reiniciar_router()
+            espera_reconexion = config.ZTE_ESPERA_RECONEXION
+
         esperas = 0
         while True:
             if self.max_esperas_421 and esperas >= self.max_esperas_421:
@@ -139,21 +151,23 @@ class Ritmo:
                              "Se detiene la captura.", esperas)
                 raise BloqueoIP("Bloqueo HTTP 421: captura detenida")
             esperas += 1
+            segundos = max(self.espera_421, espera_reconexion)
+            espera_reconexion = 0
             reintento = time.strftime(
-                "%d/%m %H:%M", time.localtime(time.time() + self.espera_421))
+                "%d/%m %H:%M", time.localtime(time.time() + segundos))
             logger.warning("HTTP 421: el servidor bloqueó la IP. Espera n.º %d de "
                            "%.0f min; nuevo intento el %s",
-                           esperas, self.espera_421 / 60, reintento)
-            self._dormir(self.espera_421)
+                           esperas, segundos / 60, reintento)
+            self._dormir(segundos)
             if driver is None:
                 break
             try:
                 driver.get(url or driver.current_url)
                 time.sleep(3)
             except Exception as e:
-                # No es un 421: que sigan los reintentos normales del llamador.
+                # No dar por recuperada la conexión si la recarga falla.
                 logger.warning("Recarga tras la espera por 421 falló: %s", e)
-                break
+                continue
             if codigo_error_http(driver) != 421:
                 logger.info("Bloqueo 421 superado tras %d espera(s)", esperas)
                 break
@@ -161,6 +175,18 @@ class Ritmo:
         self._fallas_seguidas = 0
         self._factor = min(4.0, self._factor * 1.5)
         return True
+
+    def _reiniciar_router(self):
+        """Recuperación opcional del router local; nunca omite la pausa 421."""
+        try:
+            from src.scraping.reiniciar_f680 import reiniciar_router
+
+            reiniciar_router(config.ZTE_USER, config.ZTE_PASS, config.ZTE_IP)
+            logger.info("ZTE F680: reinicio aceptado; esperando reconexión")
+        except Exception as exc:
+            # No registrar credenciales ni repetir automáticamente la orden.
+            logger.warning("ZTE F680: reinicio no confirmado (%s); "
+                           "se mantiene la espera HTTP 421", type(exc).__name__)
 
     # ---------- internos ----------
 

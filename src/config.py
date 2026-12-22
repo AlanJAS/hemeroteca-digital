@@ -65,6 +65,12 @@ RITMO_MAX_DIA = 0               # máximo de páginas por día (0 = sin tope)
 RITMO_ESPERA_421 =  7200        # tiempo espera ante error 421
 RITMO_MAX_ESPERAS_421 = 0       # cuantas veces reintenta, si 0, indefinido
 
+# Reinicio opcional del router local ante HTTP 421 (deshabilitado sin credenciales).
+ZTE_USER = os.environ.get("ZTE_USER", "")
+ZTE_PASS = os.environ.get("ZTE_PASS", "")
+ZTE_IP = os.environ.get("ZTE_IP", "192.168.1.1")
+ZTE_ESPERA_RECONEXION = 120  # mínimo en segundos; no sustituye RITMO_ESPERA_421
+
 # OCR
 TESSDATA_LANGS = ("por", "eng")  # por = páginas, eng = CAPTCHA
 

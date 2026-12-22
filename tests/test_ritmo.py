@@ -153,3 +153,61 @@ def test_configuracion(tmp_path, monkeypatch):
     assert r.max_por_dia == 500
     assert r.espera_421 == 3600
     assert r.max_esperas_421 == 5
+
+def test_421_reinicia_una_vez_y_conserva_la_espera(tmp_path, reloj, monkeypatch):
+    monkeypatch.setattr(config, "ZTE_USER", "usuario")
+    monkeypatch.setattr(config, "ZTE_PASS", "secreto")
+    intentos = []
+    monkeypatch.setattr(R.Ritmo, "_reiniciar_router", lambda self: intentos.append(True))
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    driver = DriverFalso(ERROR_421, ERROR_421, "visor normal")
+    assert r.verificar_bloqueo(driver) is True
+    assert intentos == [True]
+    assert _esperas_421(reloj) == [7200, 7200]
+    # Un nuevo 421 antes de guardar una página no vuelve a reiniciar.
+    r.verificar_bloqueo(DriverFalso(ERROR_421, "visor normal"))
+    assert intentos == [True]
+    r.pagina_ok()
+    r.verificar_bloqueo(DriverFalso(ERROR_421, "visor normal"))
+    assert intentos == [True, True]
+
+
+def test_421_sin_credenciales_no_reinicia(tmp_path, reloj, monkeypatch):
+    monkeypatch.setattr(config, "ZTE_USER", "")
+    monkeypatch.setattr(config, "ZTE_PASS", "")
+    monkeypatch.setattr(R.Ritmo, "_reiniciar_router",
+                        lambda self: pytest.fail("No debe reiniciar"))
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    assert r.verificar_bloqueo(DriverFalso(ERROR_421, "visor normal"))
+    assert _esperas_421(reloj) == [7200]
+
+
+def test_421_espera_reconexion_si_es_mayor(tmp_path, reloj, monkeypatch):
+    monkeypatch.setattr(config, "ZTE_USER", "usuario")
+    monkeypatch.setattr(config, "ZTE_PASS", "secreto")
+    monkeypatch.setattr(config, "ZTE_ESPERA_RECONEXION", 120)
+    monkeypatch.setattr(R.Ritmo, "_reiniciar_router", lambda self: None)
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json", espera_421=30)
+    assert r.verificar_bloqueo(DriverFalso(ERROR_421, "visor normal"))
+    assert reloj["dormido"] == [120, 3]
+
+
+def test_421_no_da_por_recuperada_recarga_fallida(tmp_path, reloj, monkeypatch):
+    monkeypatch.setattr(config, "ZTE_USER", "")
+    monkeypatch.setattr(config, "ZTE_PASS", "")
+    driver = DriverFalso(ERROR_421, "visor normal")
+    get_original = driver.get
+    llamadas = []
+
+    def get(url):
+        llamadas.append(url)
+        if len(llamadas) == 1:
+            raise OSError("sin conexión")
+        get_original(url)
+
+    driver.get = get
+    r = R.Ritmo(archivo_estado=tmp_path / "e.json")
+    assert r.verificar_bloqueo(driver)
+    assert _esperas_421(reloj) == [7200, 7200]
+    assert len(llamadas) == 2
+
