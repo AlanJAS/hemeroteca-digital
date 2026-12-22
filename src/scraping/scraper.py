@@ -662,7 +662,7 @@ class JornalScraper:
                             except Exception as e3:
                                 logger.warning("Preparo do visor após 421 falhou: %s", e3)
                             continue
-                        if tentativa >= 1 and tentativa < 3:
+                        if tentativa < 3:
                             # visor possivelmente travado: recarregar e saltar de novo
                             try:
                                 if abrir_visor():
