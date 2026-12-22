@@ -2,10 +2,12 @@
 
 import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 # Diretórios
 BASE_DIR = Path(__file__).parent.parent
 ROOT_DIR = Path('/')
+load_dotenv(BASE_DIR / ".env")
 DATA_DIR = BASE_DIR / "data"
 IMAGES_DIR = DATA_DIR / "images"
 TEXT_DIR = DATA_DIR / "text"
